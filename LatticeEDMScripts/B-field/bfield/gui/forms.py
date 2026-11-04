@@ -369,6 +369,12 @@ class QZFMForm(ProcedureForm):
         self.axes.currentIndexChanged.connect(self.pick.update_plan)
         self.seconds = self.add("Record length", _num(1, 36000, 900, 0, 60,
                                                       "s"))
+        self.settle = self.add(
+            "Settle before zero", _num(0, 36000, 0, 0, 300, "s"),
+            "Record and setup modes: hold the locked sensors this long "
+            "before the field zero (as --settle), reading each every 5 s "
+            "into settle_house.csv; the session ends if a laser goes off "
+            "or a lock stays lost. 0 = no settle. Run 003 used 1800 s.")
         self.sync = self.add("Modulation sync", _combo(
             ["default", "master-slave", "none", "independent"]),
             "default: master-slave with two or more sensors, none with "
@@ -398,6 +404,8 @@ class QZFMForm(ProcedureForm):
         plan_kw = dict(seconds=self.seconds.value(),
                        axes=self.axes_value(),
                        sync=None if sync == "default" else sync,
+                       settle=(self.settle.value()
+                               if mode in ("record", "setup") else 0.0),
                        require_factors=self.require.isChecked(),
                        notes=self.notes.text().strip() or None,
                        outdir=self.outdir(), name=self.run_name())

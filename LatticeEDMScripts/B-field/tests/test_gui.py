@@ -470,3 +470,15 @@ def test_analysis_shows_why_a_run_was_flagged(app, win):
     assert an.chan_checks["s1z"].isChecked()
     md = an.notes.toMarkdown()
     assert "rail test, operator note" in md and "Flagged channels" in md
+
+
+def test_qzfm_record_with_settle(app, win, tmp_path):
+    import glob
+    f = form(win, mw.FORMS[0])
+    f.quick_test()
+    f.settle.setValue(60)
+    win.start()
+    assert wait_done(app, win, 180) == 0
+    assert "settle: " in win.log.toPlainText()      # the settle step ran
+    assert glob.glob(str(tmp_path / "sim" / "**" / "settle_house.csv"),
+                     recursive=True)
