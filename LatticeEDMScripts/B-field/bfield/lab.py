@@ -42,7 +42,12 @@ class Lab:
                                sensors=load_sensors(config))
         else:
             self.sim_dir = None
-        clock.set_speed(self.speed)
+        if self.sim:
+            clock.set_speed(self.speed)
+        else:
+            # the real lab always runs on the PC clock, whatever the
+            # simulator did earlier in this process
+            clock.use_real_time()
 
     # ---------------------------------------------------------- paths
 

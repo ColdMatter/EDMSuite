@@ -90,3 +90,16 @@ def test_health_tracker_ignores_one_blank_frame():
           "zeroed": True}
     assert t.check(ok) is None
     assert "laser lock lost" in t.check(dict(ok, laser_lock=False))
+
+
+def test_real_lab_runs_on_the_pc_clock_after_a_fast_sim(tmp_path):
+    """A GUI that ran the simulator fast, then opened the bench, stamped
+    the bench run ~20 min ahead of the PC (run 009, 2026-11-04)."""
+    import time
+    open_lab(load_config(), sim=True, speed=6000.0,
+             sim_dir=str(tmp_path / "sim"))
+    time.sleep(0.2)
+    assert clock.time() - time.time() > 600      # the sim ran ahead
+    lab = open_lab(load_config())                # the bench: no hardware
+    assert not lab.sim and clock.speed() == 1.0  # touched by opening
+    assert abs(clock.time() - time.time()) < 1.0

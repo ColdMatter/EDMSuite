@@ -55,7 +55,7 @@ class SetupSettings:
     master_head: str | None = None  # which slot head is master (None: first)
     lock_timeout: float = 600.0
     outdir: str | None = None      # where guard records go; None = no guard
-    settle_s: float = 0.0          # locked wait before zeroing; 0 = none
+    settle_s: float = 0.0          # locked wait after calibrate; 0 = none
     rs: RecordSettings = field(default_factory=RecordSettings)
 
 
@@ -82,11 +82,11 @@ def mode_from_axes(axes):
 
 def setup_steps(n_heads, settle=False):
     """Two heads add reading the modulation clocks off the guard record;
-    last, because it needs that record. A settle wait goes in just before
-    the field zero."""
+    last, because it needs that record. A settle wait goes after the
+    calibrate, just before the guard record."""
     steps = SETUP_STEPS
     if settle:
-        i = steps.index("field zero")
+        i = steps.index("guard record")
         steps = steps[:i] + (SETTLE_STEP,) + steps[i:]
     return steps + ((SYNC_STEP,) if n_heads > 1 else ())
 
@@ -219,7 +219,12 @@ def wait_for_cell_lock(ctx, sensors, st=None):
 def settle(ctx, sensors, seconds, outdir=None, record=None):
     """Hold the locked heads for `seconds`, reading each one as it goes.
 
-    For warm-up before a zero and a record: sensor 2 switched itself off
+    Runs after the field zero and calibrate, so the record starts on
+    heads whose compensation has settled (the output drifts ~44 pT with a
+    ~185 s time constant after a zero; wait at least 500 s). Moved there
+    from before the zero on 2026-11-04 (user decision).
+
+    Also a watch: sensor 2 switched itself off
     while sitting idle after setup, twice (2026-10-30, 2026-11-02), and
     nobody saw it until the next auto start timed out. Ends the session
     when a head's laser goes off, or when its laser or cell temperature
@@ -574,15 +579,6 @@ def run_setup(ctx, lab, sensors, ss, session, checkpoint=None):
               f"gain {ss.gain}, {mode}" + (f", modulation {role}"
                                            if role else ""), role=role)
 
-    if ss.settle_s > 0:
-        # after the mode and clock roles, so the heads settle as they
-        # will record; before the zero, so the zero sees settled heads
-        st.start(SETTLE_STEP, f"{ss.settle_s:g} s, reading every sensor "
-                              f"every {SETTLE_POLL_S:g} s")
-        setup["settle"] = {}
-        settle(ctx, sensors, ss.settle_s, ss.outdir, setup["settle"])
-        st.done(SETTLE_STEP, setup["settle"]["summary"])
-
     st.start("field zero",
              f"settle < {sensors[lead_head].zero_cond:g} pT/s "
              f"x{ZERO_CONSECUTIVE}, give up after {ss.lock_timeout:g} s"
@@ -660,6 +656,17 @@ def run_setup(ctx, lab, sensors, ss, session, checkpoint=None):
     # LED2 drops ~16 s in the tail of a setup; the relock wait runs
     # before the guard record so the guard is not racing it
     wait_for_cell_lock(ctx, sensors, st)
+
+    if ss.settle_s > 0:
+        # after zero and calibrate, so the record starts on settled
+        # compensation (2026-11-04); the guard record then runs just
+        # before the record, as without a settle
+        st.start(SETTLE_STEP, f"{ss.settle_s:g} s after the zero and "
+                              f"calibrate, reading every sensor every "
+                              f"{SETTLE_POLL_S:g} s")
+        setup["settle"] = {}
+        settle(ctx, sensors, ss.settle_s, ss.outdir, setup["settle"])
+        st.done(SETTLE_STEP, setup["settle"]["summary"])
 
     gsec = guard_seconds(sensors)
     st.start("guard record", f"{gsec:g} s pre-flight"

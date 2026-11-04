@@ -33,8 +33,20 @@ STAGE_LOOK = {
     "stopped": ("#f1d4d7", "#7d3b42", "■"),
 }
 LEDS = (("laser_on", "laser on"), ("cellT_lock", "cell temp lock"),
-        ("laser_lock", "laser lock"), ("zeroed", "field zeroed"),
+        ("laser_lock", "laser lock"), ("zeroed", "zeroing (LED4)"),
         ("master", "modulation master"))
+# LED4 is lit only while the field-zero loop runs: it reads 0 in every
+# record since Aug 2026 and at every calibrate, after a good zero. Off is
+# the normal state once zeroed, so it shows grey, not red (2026-11-04).
+LED_TIPS = {
+    "zeroing": "The sensor's LED4. Lit only while the field-zero loop is "
+               "running; off (grey) once the zero has finished and the "
+               "compensation is held. The 'field zero' chip above says "
+               "whether this setup's zero passed.",
+    "master": "The sensor's master flag (LED |5). Recorded as evidence "
+              "only: it has contradicted the commanded roles before.",
+}
+NEUTRAL_WHEN_OFF = ("master", "zeroed")
 COMP_KEYS = (("B0_pT", "B0"), ("By_pT", "By"), ("Bz_pT", "Bz"))
 FACTOR_AXES = ("z", "y", "x")
 
@@ -65,9 +77,10 @@ class StageChip(QLabel):
 
 
 class Led(QLabel):
-    def __init__(self, label, off_is_bad=True):
+    def __init__(self, label, off_is_bad=True, tip=""):
         super().__init__()
         self.label = label
+        self.tip = tip
         self.off_is_bad = off_is_bad    # "not master" is not a fault
         self.set_on(None)
 
@@ -77,7 +90,8 @@ class Led(QLabel):
         word = "?" if on is None else ("on" if on else "off")
         self.setText(f'<span style="color:{colour}">●</span> '
                      f"{self.label}")
-        self.setToolTip(f"{self.label}: {word}")
+        self.setToolTip(f"{self.label}: {word}"
+                        + (f"\n{self.tip}" if self.tip else ""))
 
 
 class Value(QLabel):
@@ -128,7 +142,9 @@ class SensorCard(QFrame):
         leds = QHBoxLayout()
         self.leds = {}
         for key, label in LEDS:
-            led = Led(label, off_is_bad=(key != "master"))
+            led = Led(label, off_is_bad=(key not in NEUTRAL_WHEN_OFF),
+                      tip=LED_TIPS.get("zeroing" if key == "zeroed"
+                                       else key, ""))
             self.leds[key] = led
             leds.addWidget(led)
         leds.addStretch(1)

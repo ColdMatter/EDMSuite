@@ -294,7 +294,7 @@ def validate(plan, mode):
             "settle must be zero or positive")
     require(not plan.settle or mode in ("setup", "run"),
             "the settle wait belongs to a setup or a record (it comes "
-            "before the field zero)")
+            "after the field zero and calibrate)")
     if mode == "run":
         require(plan.seconds > 0, "seconds must be positive")
     if mode == "stream":

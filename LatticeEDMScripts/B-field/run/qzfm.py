@@ -15,7 +15,8 @@ come from config/lab.toml, so most runs need only a mode:
   python run/qzfm.py --standby --sensors 1,2
 
 --settle SECONDS (setup and record) holds the locked sensors that long
-before the field zero, reading each one every 5 s into settle_house.csv;
+after the field zero and calibrate, before the record, reading each one
+every 5 s into settle_house.csv;
 the session ends if a laser goes off or a lock stays lost.
 
 --sensors picks sensors by number from config/sensors.toml; each records
@@ -82,8 +83,8 @@ def build_parser():
     p.add_argument("--seconds", type=float, default=900.0)
     p.add_argument("--settle", type=float, default=None, metavar="SECONDS",
                    help="setup / record: wait this long with the sensors "
-                        "locked before the field zero, checking they stay "
-                        "on (default 0)")
+                        "locked after the field zero and calibrate, checking "
+                        "they stay on (default 0)")
     p.add_argument("--zero-cond", type=float, default=None)
     p.add_argument("--lock-timeout", type=float, default=None)
     p.add_argument("--poll-s", type=float, default=None)

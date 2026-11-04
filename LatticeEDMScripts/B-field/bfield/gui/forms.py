@@ -370,9 +370,10 @@ class QZFMForm(ProcedureForm):
         self.seconds = self.add("Record length", _num(1, 36000, 900, 0, 60,
                                                       "s"))
         self.settle = self.add(
-            "Settle before zero", _num(0, 36000, 0, 0, 300, "s"),
+            "Settle after calibrate", _num(0, 36000, 0, 0, 300, "s"),
             "Record and setup modes: hold the locked sensors this long "
-            "before the field zero (as --settle), reading each every 5 s "
+            "after the field zero and calibrate, before the record (as "
+            "--settle), reading each every 5 s "
             "into settle_house.csv; the session ends if a laser goes off "
             "or a lock stays lost. 0 = no settle. Run 003 used 1800 s.")
         self.sync = self.add("Modulation sync", _combo(
