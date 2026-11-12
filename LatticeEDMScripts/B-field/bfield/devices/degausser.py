@@ -151,6 +151,48 @@ def release_tio_session(sess):
     sess.send = stop
 
 
+TIO_SLIP_LIMIT_BYTES = 2000    # tio's reader exits the process above this
+
+
+def guard_tio_session(sess, report):
+    """Stop tio from ending the whole process; report instead.
+
+    tio's reader thread calls os._exit(0) -- no exception, no cleanup,
+    exit code 0 -- when (a) its SLIP buffer passes 2000 bytes, i.e. it fell
+    ~0.17 s behind the 115200-baud stream (warn_overload), or (b) a serial
+    read fails (recv_thread). The GUI died that way after the stream csv
+    was saved (2026-11-11 008, 2026-11-12 001, 002: no traceback, no
+    Windows crash event). (a) is only a lag: the buffer drains once the
+    reader catches up, so it is reported and the reader carries on.
+    (b) ends the reader thread alone (SystemExit); the session then sees
+    the stream and status go quiet and fails with a record.
+    `report(kind, detail)` is called from tio's reader thread.
+    """
+    def overload():
+        report("overload", len(getattr(sess, "buffer", b"") or b""))
+
+    def pub_overload():
+        q = getattr(sess, "pub_queue", None)
+        if q is not None and q.qsize() > 0.95 * (q.maxsize or TIO_QUEUE_ROWS):
+            report("queue", q.qsize())
+
+    sess.warn_overload = overload
+    sess.pub_warn_overload = pub_overload
+    recv = getattr(sess, "recv", None)
+    if recv is None:
+        return
+
+    def recv_or_stop():
+        try:
+            return recv()
+        except IOError as e:
+            if getattr(sess, "alive", True):
+                report("serial", str(e))
+            raise SystemExit
+
+    sess.recv = recv_or_stop
+
+
 def _as_row(row):
     return tuple(row) if isinstance(row, (list, tuple)) else (row,)
 
@@ -183,9 +225,37 @@ class TwinleafDG:
         self.queue_peak = 0             # most rows seen waiting at a poll
         self._saw_active = False
         self.output_max_a = DG_OUTPUT_MAX_A
+        # tio reader trouble that used to end the process (guard_tio_session)
+        self.tio_trouble = {"overload": 0, "overload_peak_bytes": 0,
+                            "queue": 0, "serial": None}
 
     def _warn(self, msg):
         self.ctx.warn(msg, self.warnings)
+
+    def _tio_report(self, kind, detail):
+        """From tio's reader thread: warn on the first of each kind, count
+        the rest (summed up at close)."""
+        t = self.tio_trouble
+        stamp = time.strftime("%H:%M:%S")
+        if kind == "overload":
+            first = t["overload"] == 0
+            t["overload"] += 1
+            t["overload_peak_bytes"] = max(t["overload_peak_bytes"], detail)
+            if first:
+                self._warn(f"{stamp} tio's reader fell behind the DG stream "
+                           f"({detail} bytes waiting; tio would have ended "
+                           f"the program here). Carrying on; rows may have "
+                           f"gaps")
+        elif kind == "queue":
+            if t["queue"] == 0:
+                self._warn(f"{stamp} tio's stream queue >95% full ({detail}"
+                           f" rows; tio would have ended the program here)")
+            t["queue"] += 1
+        elif kind == "serial":
+            t["serial"] = f"{stamp} {detail}"
+            self._warn(f"{stamp} DG serial read failed ({detail}); tio's "
+                       f"reader stopped (tio would have ended the program "
+                       f"here). Stream and status will go quiet")
 
     def connect(self):
         try:
@@ -196,6 +266,9 @@ class TwinleafDG:
             raise DgConnectError(
                 f"could not open DG on {self.port!r}: {e} -- close DG "
                 f"Control / other serial clients (the port is exclusive)")
+        sess = getattr(self.dev, "_tio", None)
+        if sess is not None:
+            guard_tio_session(sess, self._tio_report)
         info = {"backend": "tio", "port": self.port}
         for attr in ("desc", "name", "serial"):
             with contextlib.suppress(Exception):
@@ -457,6 +530,11 @@ class TwinleafDG:
         dev, self.dev = self.dev, None
         if dev is None:
             return
+        t = self.tio_trouble
+        if t["overload"] > 1:
+            self._warn(f"tio's reader fell behind {t['overload']} times this "
+                       f"session (peak {t['overload_peak_bytes']} bytes "
+                       f"waiting, limit {TIO_SLIP_LIMIT_BYTES})")
         sess = getattr(dev, "_tio", None)
         ser = getattr(sess, "serial", None)
         if sess is None or ser is None:

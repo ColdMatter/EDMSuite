@@ -426,3 +426,104 @@ def test_an_unexpected_error_keeps_its_traceback(sim_lab, tmp_path,
     assert sess.run() == 1
     d = doc_of(sess)
     assert "IndexError" in d["traceback"] and "boom" in d["traceback"]
+
+
+# -- tio's os._exit paths (2026-11-12: the GUI died just after the stream
+# csv was saved, twice; no traceback, no Windows crash event) --
+
+def _loop_session(monkeypatch):
+    """A real tio session on pyserial's loopback port; os._exit records
+    instead of ending pytest."""
+    pytest.importorskip("tio")
+    import serial
+    import tio.tio_session as ts
+    exits = []
+
+    def fake_exit(code):
+        exits.append(code)
+        raise SystemExit
+    monkeypatch.setattr(os, "_exit", fake_exit)
+    real = serial.serial_for_url
+    monkeypatch.setattr(ts.serial, "serial_for_url",
+                        lambda url, **kw: real("loop://", **kw))
+    sess = ts.TIOSession("COM99", specialize=False)
+    return sess, exits
+
+
+def _wait(cond, timeout=5.0):
+    import time
+    t_end = time.monotonic() + timeout
+    while time.monotonic() < t_end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+LAG_BYTES = b"\x01" * 3000      # ~0.26 s of the 115200-baud stream, unread
+
+
+@pytest.mark.filterwarnings(
+    "ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_unguarded_tio_reader_ends_the_process_on_a_lag(monkeypatch):
+    sess, exits = _loop_session(monkeypatch)
+    sess.serial.write(LAG_BYTES)
+    assert _wait(lambda: exits), "tio's overload exit not reproduced"
+    sess.alive = False
+
+
+@pytest.mark.filterwarnings(
+    "ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_guarded_tio_reader_survives_a_lag(monkeypatch):
+    from bfield.devices.degausser import guard_tio_session
+    sess, exits = _loop_session(monkeypatch)
+    seen = []
+    guard_tio_session(sess, lambda kind, detail: seen.append((kind, detail)))
+    sess.serial.write(LAG_BYTES)
+    assert _wait(lambda: seen)
+    assert seen[0][0] == "overload" and seen[0][1] > 2000
+    assert sess.socket_recv_thread.is_alive()
+    assert exits == []
+    sess.alive = False
+
+
+@pytest.mark.filterwarnings(
+    "ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_guarded_tio_serial_error_stops_only_the_reader(monkeypatch):
+    import serial
+    from bfield.devices.degausser import guard_tio_session
+    sess, exits = _loop_session(monkeypatch)
+    seen = []
+    guard_tio_session(sess, lambda kind, detail: seen.append((kind, detail)))
+
+    def broken(*_a, **_k):
+        raise serial.SerialException("device disconnected")
+    monkeypatch.setattr(sess.serial, "read", broken)
+    sess.socket_recv_thread.join(5.0)
+    assert not sess.socket_recv_thread.is_alive()
+    assert seen and seen[0][0] == "serial"
+    assert exits == []
+
+
+@pytest.mark.filterwarnings(
+    "ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_dg_reports_a_lag_and_still_releases_the_port(monkeypatch):
+    from bfield.devices.degausser import TwinleafDG
+    sess, exits = _loop_session(monkeypatch)
+
+    class Dev:
+        _tio = sess
+
+    class Ctx:
+        def warn(self, msg, sink):
+            sink.append(msg)
+    warnings = []
+    dg = TwinleafDG("loop://", Ctx(), warnings, backend=lambda _p: Dev())
+    dg.connect()                    # installs the guard
+    sess.serial.write(LAG_BYTES)
+    assert _wait(lambda: dg.tio_trouble["overload"] >= 1)
+    dg.close()
+    assert not sess.socket_recv_thread.is_alive()
+    assert not sess.serial.is_open
+    assert exits == []
+    assert any("fell behind" in w for w in warnings)

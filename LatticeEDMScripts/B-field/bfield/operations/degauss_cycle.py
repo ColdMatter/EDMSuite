@@ -684,6 +684,9 @@ class DegaussSession:
                 if self.doc.get("stream_decimation"):
                     self._restore_decimation()
                 self.dg.close()
+                trouble = getattr(self.dg, "tio_trouble", None)
+                if trouble:
+                    self.doc["tio_trouble"] = dict(trouble)
         except (KeyboardInterrupt, Stopped):
             self.ctx.error("interrupted before driving.")
             return 130
