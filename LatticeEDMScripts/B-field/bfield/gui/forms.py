@@ -470,14 +470,16 @@ class DegaussForm(ProcedureForm):
     title = "Degauss"
     bench_ok = True
     cli = "run/degauss.py"
-    blurb = ("Twinleaf DG: status, a stepped saturation check, or one full "
-             "cycle with the readback gate and taper QC. Same as "
-             "run/degauss.py. You are asked the safety checklist before "
-             "anything is driven.")
+    blurb = ("Twinleaf DG: status, a stepped saturation check, one full "
+             "cycle with the readback gate and taper QC, or watch: follow a "
+             "cycle already running (e.g. after the GUI closed mid-cycle) "
+             "to idle; Abort there aborts it. Run and check refuse to start "
+             "while the unit is mid-cycle. Same as run/degauss.py. You are "
+             "asked the safety checklist before anything is driven.")
 
     def build(self):
         d = self.config.section("degausser")
-        self.mode = self.add("Mode", _combo(["run", "check", "status"], "run"))
+        self.mode = self.add("Mode", _combo(["run", "check", "status", "watch"], "run"))
         self.amp = self.add("Amplitude (run)", _num(0.1, 10, 8.0, 2, 0.5, "A"))
         self.amps = self.add("Amplitudes (check)", _text("1,1.5,2,2.5"),
                              "increasing, comma separated")

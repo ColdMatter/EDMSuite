@@ -9,6 +9,7 @@ same exit codes: 0 verified pass / 30 QC refused or stream missing
 trigger (nothing driven) / 130 Ctrl-C / 1 crash.
 
   python run/degauss.py --status
+  python run/degauss.py --watch      (a cycle left running)
   python run/degauss.py --check --amps "1,1.5,2,2.5"
   python run/degauss.py --run --amp 8 --coil parallel4
   python run/degauss.py --run --amp 8 --coil parallel4 --plot
@@ -45,6 +46,9 @@ def build_parser():
                    help="stepped short cycles for the saturation search")
     p.add_argument("--run", action="store_true",
                    help="one full degauss cycle")
+    p.add_argument("--watch", action="store_true",
+                   help="follow a cycle already running to idle (nothing "
+                        "triggered; Ctrl-C aborts it)")
     p.add_argument("--port", default=None,
                    help="serial port (default: config [degausser] port)")
     p.add_argument("--amp", type=float, default=None,
@@ -106,10 +110,11 @@ def main(argv=None):
             raise ConfigError(f"--replay needs the GUI packages ({e})")
         replay(args.replay, say=lambda tag, msg: print(f"[{tag}] {msg}"))
         return 0
-    picked = [m for m in ("status", "check", "run") if getattr(args, m)]
+    picked = [m for m in ("status", "check", "run", "watch")
+              if getattr(args, m)]
     if len(picked) != 1:
-        raise ConfigError("pick exactly one mode: --status, --check or --run"
-                          " (or --replay)")
+        raise ConfigError("pick exactly one mode: --status, --check, --run "
+                          "or --watch (or --replay)")
     if args.plot and picked[0] == "status":
         raise ConfigError("--plot goes with --check or --run")
     ctx, lab = open_from_args(args)

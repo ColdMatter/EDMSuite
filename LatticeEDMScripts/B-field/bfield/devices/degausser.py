@@ -46,11 +46,28 @@ STREAM_POLL_ROWS = 400              # per read_rows drain, ~1 s of stream
 TIO_QUEUE_ROWS = 1000
 STREAM_QUEUE_WARN_FRAC = 0.9        # warn: tio may be tossing rows
 
-# phase codes read off hardware; soak/taper match commanded durations,
-# ramp is state-dependent (1.6 s at 2 A to 12.6 s at 8 A), -3 = unit fault
-DG_PHASE_NAMES = {0: "idle", 4: "measuring", 5: "ramping", 6: "soaking",
-                  7: "taper", 8: "cooldown", -3: "fault"}
-DG_STATUS_FAULT = -3
+# status codes, Twinleaf's list (their website, typed in 2026-11-10);
+# short names for logs and plots. Ramp is state-dependent (1.6 s at 2 A
+# to 12.6 s at 8 A). Any negative code is a fault: the unit cuts the
+# cycle itself, output decaying ~14 s.
+DG_PHASE_NAMES = {0: "idle", 3: "starting", 4: "measuring", 5: "ramping",
+                  6: "soaking", 7: "taper", 8: "cooldown",
+                  -1: "fault: load resistance", -2: "fault: power SOA",
+                  -3: "fault: over temperature", -4: "fault: over voltage"}
+DG_STATUS_TEXT = {
+    -4: "over voltage error",
+    -3: "over temperature error",
+    -2: "output power exceeded safe operating area",
+    -1: "error determining connected load resistance",
+    0: "idle",
+    3: "starting",
+    4: "measuring ADC offset",
+    5: "ramping up amplitude and measuring applied load",
+    6: "soak period: constant amplitude",
+    7: "run period: linearly decreasing amplitude",
+    8: "cooldown period",
+}
+DG_STATUS_FAULT = -3        # over temperature: the one seen on the bench
 DG_PHASE_CODES = {"measuring": 4, "ramping": 5, "soaking": 6,
                   "running": 7, "cooldown": 8, "idle": 0}
 WAVEFORM_KEYS = ("current", "frequency", "soaktime", "duration")
@@ -61,8 +78,8 @@ STREAM_KEYS = ("active", "decimation", "cutoff", "autocutoff")
 def status_is_idle(st):
     """True when a status reading means the output is idle.
 
-    None is not idle (no reading is no proof); -3 fault is not idle
-    (output still falling during the ~14 s fault decay)."""
+    None is not idle (no reading is no proof); a fault (negative) is not
+    idle (output still falling during the ~14 s fault decay)."""
     if st is None:
         return False
     return str(st).strip().lower() in ("0", "idle", "done", "none")
@@ -104,6 +121,34 @@ def real_tio_backend(port):
         raise DgConnectError(
             f"tio-python unavailable ({e}); run `pip install tio` (lab PC)")
     return tldevice.Device(port)
+
+
+TIO_READER_EXIT_S = 3.0     # tio reads with a 1 s serial timeout
+
+
+def release_tio_session(sess):
+    """Tell a tio session's threads to stop, quietly.
+
+    The reader leaves its read loop once `alive` is False and hands None
+    to the decoder; raising SystemExit there (and in the heartbeat
+    sender) ends each thread without a traceback and without reaching
+    tio's os._exit paths.
+    """
+    def stop(*_a, **_k):
+        raise SystemExit
+
+    sess.alive = False
+    proto = getattr(sess, "protocol", None)
+    if proto is not None:
+        decode = proto.decode_packet
+
+        def decode_or_stop(packet):
+            if packet is None or not sess.alive:
+                raise SystemExit
+            return decode(packet)
+
+        proto.decode_packet = decode_or_stop
+    sess.send = stop
 
 
 def _as_row(row):
@@ -400,5 +445,32 @@ class TwinleafDG:
         return 0.5
 
     def close(self):
+        """Release the serial port.
+
+        tio's TIOSession.close() is a stub (`pass`): the port and its two
+        threads stayed open, so in the GUI (one process, many runs) the
+        next run's connect got 'access denied' on the COM port -- error
+        10 (2026-11-06). The CLI never saw it: its process exits.
+        Order matters: tio's reader calls os._exit(0) on a serial error,
+        so the reader must be out of its read before the port closes.
+        """
+        dev, self.dev = self.dev, None
+        if dev is None:
+            return
+        sess = getattr(dev, "_tio", None)
+        ser = getattr(sess, "serial", None)
+        if sess is None or ser is None:
+            with contextlib.suppress(Exception):
+                dev.close()
+            return
+        release_tio_session(sess)
+        reader = getattr(sess, "socket_recv_thread", None)
+        if reader is not None:
+            reader.join(TIO_READER_EXIT_S)
+        if reader is not None and reader.is_alive():
+            self._warn(f"the DG port {self.port} was not released (tio's "
+                       "reader did not stop) -- restart the program "
+                       "before the next degauss")
+            return
         with contextlib.suppress(Exception):
-            self.dev.close()
+            ser.close()

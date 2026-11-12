@@ -8,9 +8,13 @@ waveform (CSV) and the status-phase timeline, QCs the taper, records t0
 for the relaxation series, and writes <outdir>/degauss_session.json on
 every exit path.
 
-Modes: status (identity / RPC list / waveform settings); check (stepped
-short cycles, |Z| collapse marks wall saturation, stops at the first
-unverified taper); run (one full cycle).
+Modes: status (identity / RPC list / waveform settings / whether a cycle
+is running); check (stepped short cycles, |Z| collapse marks wall
+saturation, stops at the first unverified taper); run (one full cycle);
+watch (follow a cycle already running -- e.g. one started before the
+program died -- until the unit is idle, saving its stream; triggers
+nothing, Stop aborts it). check and run refuse to trigger while the unit
+is mid-cycle.
 
 Safety: QZFM 19V power switch OFF before any energized mode (sensor may
 stay in the bore); amplitude capped at max_amp (default 8 A = vendor
@@ -31,10 +35,12 @@ readback refused the trigger (nothing driven) / 130 stop / 1 crash.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import subprocess
 import time
+import traceback
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -47,7 +53,8 @@ from bfield.constants import (DG_BENCH_FREQ_HZ, DG_RECIPE_AMP_A,
 from bfield.devices.degausser import (DG_FREQ_HARD_HZ, DG_OUTPUT_MAX_A,
                                       DG_OUTPUT_MAX_V, DG_PHASE_CODES,
                                       DG_PHASE_NAMES, DG_SOAK_HARD_S,
-                                      DG_TAPER_HARD_S, WAVEFORM_KEYS,
+                                      DG_STATUS_TEXT, DG_TAPER_HARD_S,
+                                      WAVEFORM_KEYS,
                                       fmt_status, rpc_name, status_is_idle)
 from bfield.config import PROJECT_DIR
 from bfield.errors import (BFieldError, ConfigError, DgError, ReadbackError,
@@ -80,6 +87,7 @@ QC_PEAK_FRAC = 0.80                 # drive peak below this fraction of the
 READBACK_REL_TOL = 1e-4             # float32 quantization allowance;
                                     # still catches a firmware clamp
 ABORT_CONFIRM_S = 10.0              # bounded idle poll after degauss.abort
+MODES = ("status", "check", "run", "watch")
 
 # a cut taper leaves the walls magnetized by an unmeasured amount;
 # true in all three abort states, so said once here
@@ -112,7 +120,7 @@ def parse_amps(text):
 
 @dataclass
 class DegaussSettings:
-    mode: str = "run"             # status | check | run
+    mode: str = "run"             # status | check | run | watch
     port: str | None = None
     amp: float | None = None
     amps: list | None = None
@@ -133,7 +141,7 @@ class DegaussSettings:
 def validate_settings(s):
     """Refusals raise; returns notes (deliberate-looking choices)."""
     notes = []
-    require(s.mode in ("status", "check", "run"), f"bad mode {s.mode!r}")
+    require(s.mode in MODES, f"bad mode {s.mode!r}")
     require(s.port, "the degausser port is required (COMx on Windows; "
                     "[degausser] port in config/lab.toml)")
     lo, hi = DG_FREQ_HARD_HZ
@@ -310,8 +318,11 @@ def qc_metrics(rows, columns, expected=None):
     rate_hz = None
     if si is not None and codes:
         if fault:
-            reasons.append(f"device fault (status {min(codes)}) in the "
-                           f"record -- the unit cut the cycle itself")
+            what = "; ".join(f"{c} {DG_STATUS_TEXT.get(c, 'unknown fault')}"
+                             for c in sorted({c for c in codes if c < 0},
+                                             reverse=True))
+            reasons.append(f"device fault (status {what}) in the record "
+                           f"-- the unit cut the cycle itself")
         if not cooldown_seen:
             reasons.append("no cooldown phase in the record -- the cycle "
                            "did not terminate normally")
@@ -350,6 +361,7 @@ def qc_metrics(rows, columns, expected=None):
                    i_peak=peak, monotonic_frac=round(monotonic_frac, 3),
                    terminal_frac=round(terminal_frac, 4),
                    dc_frac=round(dc_frac, 4), fault=fault,
+                   fault_codes=sorted({c for c in codes if c < 0}),
                    cooldown_seen=cooldown_seen,
                    stream_rate_hz=(None if rate_hz is None
                                    else round(rate_hz, 1)),
@@ -650,6 +662,8 @@ class DegaussSession:
                     return self.status()
                 if s.mode == "check":
                     return self.check()
+                if s.mode == "watch":
+                    return self.watch()
                 return self.degauss()
             except (KeyboardInterrupt, Stopped):
                 # a mid-cycle interrupt already aborted inside run_cycle;
@@ -680,6 +694,8 @@ class DegaussSession:
             return e.code
         except Exception as e:
             self.doc["end_reason"] = f"{type(e).__name__}: {e}"
+            # 2026-11-10: an IndexError with no traceback could not be traced
+            self.doc["traceback"] = traceback.format_exc()
             self.ctx.error(f"ERROR[1] {type(e).__name__}: {e}")
             return 1
         finally:
@@ -704,8 +720,9 @@ class DegaussSession:
             if self.s.outdir is None and self.lab.dated:
                 # the dated run folder is the session folder itself
                 return self.lab.new_run_dir(
-                    self.s.name or ("DegaussCheck" if self.s.mode == "check"
-                                    else "Degauss"))
+                    self.s.name or {"check": "DegaussCheck",
+                                    "watch": "DegaussWatch"}.get(
+                                        self.s.mode, "Degauss"))
             parent = self.s.outdir or self.lab.bucket("degauss")
             os.makedirs(parent, exist_ok=True)
             return stamped_dir(parent, "dg")
@@ -738,6 +755,10 @@ class DegaussSession:
             self.ctx.say("status", "waveform stream settings (degauss.data.*):")
             for key, value in stream.items():
                 self.ctx.say("status", f"  degauss.data.{key:<11} = {value}")
+        busy = self._busy_phase()
+        if busy is not None:
+            self.ctx.say("status", f"the unit is MID-CYCLE: {busy}. Mode = "
+                                   f"watch follows it (Stop there aborts it)")
         cur = wave.get("current")
         if cur is not None and cur > self.s.max_amp:
             # bench D-7: the unit once arrived holding 5 A against a
@@ -746,6 +767,7 @@ class DegaussSession:
                                    f"is above max_amp {self.s.max_amp:g} A "
                                    f"-- the front panel would drive it, this "
                                    f"program would refuse it")
+        self.doc["running"] = busy
         self.doc["outcome"] = "completed"
         self.doc["end_reason"] = "status dump"
         self.status_result = {"device": info, "waveform": wave}
@@ -800,9 +822,35 @@ class DegaussSession:
             self.warn(f"could not put degauss.data.decimation back to "
                       f"{before} ({e}) -- set it with --status / the VI")
 
+    def _busy_phase(self):
+        """None when the unit reads idle or its status is unreadable;
+        otherwise what it is doing, e.g. 'taper (status 7)'."""
+        st = self.dg.status()
+        if st is None:
+            self.ctx.say("status", "cycle state unknown: status unreadable")
+            return None
+        if status_is_idle(st):
+            self.ctx.say("status", "the unit is idle (no cycle running)")
+            return None
+        return fmt_status(st)
+
+    def _refuse_if_running(self):
+        """Never trigger into a running cycle (2026-11-10: the GUI died
+        mid-cycle, the next run triggered into it; its abort was acked
+        but the unit stayed busy)."""
+        busy = self._busy_phase()
+        if busy is not None:
+            self.doc["running"] = busy
+            raise DgError(f"the DG is already running a cycle ({busy}), "
+                          f"probably one started before the program "
+                          f"closed -- nothing triggered. Use Mode = watch "
+                          f"to follow it to idle (Stop there aborts it), or "
+                          f"wait for the unit to finish")
+
     def _connect_for_drive(self):
         info = self.dg.connect()
         self.doc["device"] = info
+        self._refuse_if_running()
         self.doc["settings_before"] = self.dg.get_waveform()
         stream = self._stream_settings()
         if stream is not None:
@@ -928,6 +976,86 @@ class DegaussSession:
                            f"degauss cycle before any measurement.")
         return 30
 
+    def watch(self):
+        """Follow a cycle that is already running (nothing triggered)
+        until the unit reads idle; the stream is saved like a cycle's.
+        Stop / Abort goes through run()'s handler: degauss.abort."""
+        dg = self.dg
+        info = dg.connect()
+        self.doc["device"] = info
+        wave = dg.get_waveform()
+        self.doc["settings_before"] = wave
+        busy = self._busy_phase()
+        self.doc["running"] = busy
+        if busy is None:
+            self.doc["outcome"] = "completed"
+            self.doc["end_reason"] = "nothing running"
+            self.ctx.say("watch", "no cycle to follow")
+            return 0
+        rec = {"index": 1, "watched": True, "found": busy,
+               "requested": wave, "start": clock.iso_now(), "end": None,
+               "status_polled": [], "status_timeline": None,
+               "stream_csv": None, "figure": None, "n_rows": 0,
+               "outcome": "watching",
+               "pc_clock": {"arrivals": [], "rpc_ms": []}}
+        self.doc["cycles"].append(rec)
+        self.write()
+        self.ctx.say("watch", f"following a cycle already running ({busy}); "
+                              f"its start was not seen, so no taper QC. Stop "
+                              f"ABORTS it.")
+        known = all(wave.get(k) is not None for k in ("soaktime", "duration"))
+        plan = (dg_cycle_plan_s(wave["soaktime"], wave["duration"]) if known
+                else DG_TAPER_HARD_S[1])
+        deadline = (clock.monotonic() + plan * DG_WATCHDOG_FACTOR
+                    + DG_WATCHDOG_PAD_S)
+        self._live("start_cycle", 1, f"watching a running cycle ({busy})",
+                   "watched cycle")
+        rows = []
+        t0 = clock.monotonic()
+        last = object()
+        try:
+            while True:
+                self.ctx.check_stop()
+                st = dg.status()
+                if st != last:
+                    rec["status_polled"].append([clock.iso_now(), st])
+                    last = st
+                    if st is not None:
+                        self.ctx.say("watch", f"status: {fmt_status(st)}")
+                dg.read_rows(rows)
+                rec["pc_clock"]["arrivals"].append(
+                    [round(clock.monotonic() - t0, 3), len(rows)])
+                self._live("update", rows, dg.columns)
+                self.ctx.progress(None, "watching the degausser")
+                if st is not None and status_is_idle(st):
+                    break
+                if clock.monotonic() > deadline:
+                    raise DgError("watchdog: the watched cycle was still "
+                                  "running past its time plan")
+                self._sleep(dg.poll_sleep_s())
+            dg.read_rows(rows)
+        except BaseException:
+            # Stop: run() sends the abort; keep what was seen first
+            rec["n_rows"] = len(rows)
+            with contextlib.suppress(OSError):
+                rec["stream_csv"] = write_stream_csv(self.outdir, 1, rows,
+                                                     dg.columns)
+            raise
+        rec["end"] = clock.iso_now()
+        rec["n_rows"] = len(rows)
+        rec["stream_csv"] = write_stream_csv(self.outdir, 1, rows, dg.columns)
+        rec["status_timeline"] = phase_timeline(
+            rows, dg.columns, arrivals=rec["pc_clock"]["arrivals"])
+        rec["outcome"] = "watched-to-idle"
+        rec["figure"] = self._save_figure(1, rows, dg.columns, rec)
+        self._live("end_cycle", rec)
+        self.doc["outcome"] = "completed"
+        self.doc["end_reason"] = "watched cycle reached idle"
+        self.ctx.say("done", "the unit is idle. The cycle was only watched "
+                             "from part-way, so its taper is not verified: "
+                             "redo the degauss before trusting the walls.")
+        return 0
+
     # -- one cycle ------------------------------------------------------
 
     def _stop_and_report(self, rec, idx, rows):
@@ -1012,6 +1140,9 @@ class DegaussSession:
         try:
             rec["trigger"] = clock.iso_now()
             dg.trigger()
+            # a record on disk even if the process dies mid-cycle
+            # (2026-11-10: 002 left an empty folder)
+            self.write()
             t_start = clock.monotonic()
             deadline = (t_start + plan * DG_WATCHDOG_FACTOR
                         + DG_WATCHDOG_PAD_S)
@@ -1085,12 +1216,15 @@ class DegaussSession:
             self.warn(f"cycle {idx} QC flagged: "
                       f"{'; '.join(rec['qc']['reasons'])}")
             if rec["qc"].get("fault"):
-                self.warn(f"cycle {idx}: the DG cut this cycle itself (fault "
-                          f"code in the stream, taper "
+                what = "; ".join(
+                    f"{c} = {DG_STATUS_TEXT.get(c, 'unknown fault')}"
+                    for c in rec["qc"].get("fault_codes") or []
+                ) or "a fault code"
+                self.warn(f"cycle {idx}: the DG cut this cycle itself "
+                          f"({what}; taper "
                           f"{rec['qc'].get('taper_measured_s')} s of "
                           f"{wave['duration']:g} s) -- keep the stream CSV "
-                          f"for the vendor; mechanism deliberately not "
-                          f"guessed here")
+                          f"for the vendor")
         i_peak = (rec["qc"] or {}).get("i_peak")
         if i_peak is not None and float(i_peak) < QC_PEAK_FRAC * amp:
             self.warn(f"cycle {idx}: drive peaked at {i_peak:.2f} A vs the "

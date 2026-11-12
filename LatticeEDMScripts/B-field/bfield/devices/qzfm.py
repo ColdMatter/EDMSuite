@@ -25,7 +25,7 @@ from bfield import clock
 from bfield.constants import (CAL_FACTOR_MAX, CAL_FACTOR_MIN, COMP_ABORT_PT)
 from bfield.devices.watchdog import run_with_watchdog
 from bfield.errors import (ConfigError, LinkTimeout, PortBusyError,
-                           PortLostError, SensorAbort, SensorError)
+                           PortLostError, SensorAbort, SensorError, Stopped)
 
 # every timeout exists because the QZFM package blocks without one
 SERIAL_TIMEOUT_S = 2.0         # pyserial read timeout, set right after connect
@@ -106,6 +106,12 @@ def frame_is_blank(s):
 
 # the QZFM protocol is ASCII; anything above 0x7f is line noise
 _HIGH_BYTES = bytes.maketrans(bytes(range(0x80, 0x100)), b"?" * 128)
+# LED4 (field zeroed) as the sensor last reported it. The vendor's
+# update_status sets every LED missing from one read to False; the
+# physical LED4 stays lit after a zero while the GUI dot went green only
+# for the zero's final check (2026-11-05), so the sensor apparently does
+# not repeat its LED4 line in every read. Track the last |4x code seen.
+_LED4_CODE = re.compile(rb"\|4([01])")
 
 
 def make_reads_decodable(q):
@@ -120,10 +126,16 @@ def make_reads_decodable(q):
     if ser is None or getattr(ser, "_reads_are_ascii", False):
         return
     inner = ser.read
+    ser._led4 = None
 
     def read(size=1):
         data = inner(size)
-        return data.translate(_HIGH_BYTES) if data else data
+        if data:
+            data = data.translate(_HIGH_BYTES)
+            seen = _LED4_CODE.findall(data)
+            if seen:
+                ser._led4 = seen[-1] == b"1"
+        return data
 
     ser.read = read
     ser._reads_are_ascii = True
@@ -200,7 +212,8 @@ class QZFMSensor:
     def _warn(self, msg):
         self.ctx.warn(msg)
 
-    def _call(self, fn, timeout, desc, heartbeat=None, heartbeat_s=None):
+    def _call(self, fn, timeout, desc, heartbeat=None, heartbeat_s=None,
+              stoppable=False):
         if self.dead:
             raise SensorError(f"serial link is dead ({desc} refused)")
 
@@ -216,8 +229,10 @@ class QZFMSensor:
 
         try:
             return run_with_watchdog(locked, timeout, desc, kill_link,
-                                     heartbeat, heartbeat_s, warn=self._warn)
-        except LinkTimeout:
+                                     heartbeat, heartbeat_s, warn=self._warn,
+                                     stop=(self._stop_requested if stoppable
+                                           else None))
+        except (LinkTimeout, Stopped):
             self.dead = True
             raise
         except Exception as e:
@@ -232,6 +247,11 @@ class QZFMSensor:
                     "module's power, replug the sensor, then check status"
                 ) from e
             raise
+
+    def _stop_requested(self):
+        """The GUI's Abort; a ctx without one (CLI) never stops here."""
+        fn = getattr(self.ctx, "stop_requested", None)
+        return bool(fn()) if fn is not None else False
 
     def connect(self):
         # the package's connect blocks with no read timeout, so watchdog
@@ -299,6 +319,14 @@ class QZFMSensor:
         if ser is not None:
             ser.close()   # failures surface via run_with_watchdog
 
+    def _led4(self, led):
+        """LED4 as last reported (see _LED4_CODE); the vendor's flag when
+        no |4 code has been seen on this link yet."""
+        last = getattr(getattr(self.qzfm, "ser", None), "_led4", None)
+        if last is not None:
+            return bool(last)
+        return bool(led.get("field zeroed (LED4)", False))
+
     def _snapshot(self):
         q = self.qzfm
         q.update_status()
@@ -313,7 +341,7 @@ class QZFMSensor:
             "laser_on": bool(led.get("laser on (LED1)", False)),
             "cellT_lock": bool(led.get("cell temp lock (LED2)", False)),
             "laser_lock": bool(led.get("laser lock (LED3)", False)),
-            "zeroed": bool(led.get("field zeroed (LED4)", False)),
+            "zeroed": self._led4(led),
             "master": bool(led.get("is master", False)),
         }
         snap = out
@@ -372,7 +400,7 @@ class QZFMSensor:
                 lambda: self.qzfm.auto_start(block=True, show=False,
                                              zero_calibrate=False),
                 self.lock_timeout, "auto start",
-                heartbeat=beat, heartbeat_s=BRINGUP_REPORT_S)
+                heartbeat=beat, heartbeat_s=BRINGUP_REPORT_S, stoppable=True)
         except LinkTimeout as e:
             raise LinkTimeout(
                 f"{self.display}: {e}. State at start: laser_on={snap['laser_on']}, "

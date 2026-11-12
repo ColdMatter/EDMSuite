@@ -314,3 +314,115 @@ def test_20hz_is_not_flagged():
                                               amp=8.0, freq=20.0,
                                               coil="parallel"))
     assert not any("freq" in n for n in notes)
+
+
+# tio's threads end with SystemExit, which Python's thread hook ignores
+# but pytest's reports
+@pytest.mark.filterwarnings(
+    "ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_close_releases_the_tio_port(monkeypatch):
+    """2026-11-06: tio's close() is a stub, so the GUI's second degauss
+    could not open COM5 (error 10). close() must stop tio's threads and
+    close the port, without tripping tio's os._exit paths."""
+    pytest.importorskip("tio")
+    import threading
+    import serial
+    import tio.tio_session as ts
+    from bfield.devices.degausser import TwinleafDG
+
+    opened = []
+    real = serial.serial_for_url
+
+    def loop(url, **kw):
+        port = real("loop://", **kw)
+        opened.append(port)
+        return port
+
+    monkeypatch.setattr(ts.serial, "serial_for_url", loop)
+    sess = ts.TIOSession("COM99", specialize=False)
+
+    class Dev:
+        _tio = sess
+
+    class Ctx:
+        def warn(self, msg, warnings=None):
+            raise AssertionError(msg)
+
+    dg = TwinleafDG("COM99", Ctx(), [])
+    dg.dev = Dev()
+    before = threading.active_count()
+    dg.close()
+    assert not sess.socket_recv_thread.is_alive()
+    assert not opened[0].is_open
+    sess.socket_send_thread.join(2)
+    assert not sess.socket_send_thread.is_alive()
+    assert threading.active_count() <= before - 2
+    dg.close()                      # a second close is harmless
+
+
+def running_unit(lab, monkeypatch, taper=10.0):
+    """A simulated DG already mid-cycle, shared by every connect (the
+    unit keeps running when the program that started it dies)."""
+    from bfield.devices import simulated
+    dev = simulated.FakeTioDevice("COM5", lab.world)
+    dev.degauss.waveform.duration(taper)
+    dev.degauss.waveform.soaktime(2.0)
+    dev.degauss.trigger()
+    monkeypatch.setattr(simulated, "dg_backend", lambda world: (lambda p: dev))
+    return dev
+
+
+def test_run_refuses_to_trigger_into_a_running_cycle(sim_lab, tmp_path,
+                                                     monkeypatch):
+    # 2026-11-10: the GUI died mid-cycle; the next run triggered into it
+    ctx, lab = sim_lab(60.0)
+    running_unit(lab, monkeypatch)
+    sess = DegaussSession(ctx, lab, settings(tmp_path))
+    code = sess.run()
+    d = doc_of(sess)
+    assert code != 0 and d["outcome"] == "failed"
+    assert "already running a cycle" in d["end_reason"]
+    assert d["running"] and d["cycles"] == []          # nothing triggered
+
+
+def test_watch_follows_a_running_cycle_to_idle(sim_lab, tmp_path,
+                                               monkeypatch):
+    ctx, lab = sim_lab(60.0)
+    running_unit(lab, monkeypatch)
+    sess = DegaussSession(ctx, lab, settings(tmp_path, mode="watch",
+                                             name="DegaussWatch"))
+    assert sess.run() == 0
+    d = doc_of(sess)
+    cyc = d["cycles"][0]
+    assert cyc["watched"] and cyc["outcome"] == "watched-to-idle"
+    assert cyc["n_rows"] > 100 and cyc["stream_csv"]
+    assert d["outcome"] == "completed"
+
+
+def test_watch_with_nothing_running(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    sess = DegaussSession(ctx, lab, settings(tmp_path, mode="watch"))
+    assert sess.run() == 0
+    assert doc_of(sess)["end_reason"] == "nothing running"
+
+
+def test_status_reports_a_running_cycle(sim_lab, tmp_path, monkeypatch):
+    ctx, lab = sim_lab(60.0)
+    running_unit(lab, monkeypatch)
+    sess = DegaussSession(ctx, lab, settings(tmp_path, mode="status"))
+    assert sess.run() == 0
+    assert doc_of(sess)["running"]
+
+
+def test_an_unexpected_error_keeps_its_traceback(sim_lab, tmp_path,
+                                                 monkeypatch):
+    from bfield.devices.degausser import TwinleafDG
+
+    def boom(self):
+        raise IndexError("list index out of range")
+    monkeypatch.setattr(TwinleafDG, "trigger", boom)
+    ctx, lab = sim_lab(60.0)
+    sess = DegaussSession(ctx, lab, settings(tmp_path))
+    assert sess.run() == 1
+    d = doc_of(sess)
+    assert "IndexError" in d["traceback"] and "boom" in d["traceback"]

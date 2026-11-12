@@ -103,3 +103,93 @@ def test_real_lab_runs_on_the_pc_clock_after_a_fast_sim(tmp_path):
     lab = open_lab(load_config())                # the bench: no hardware
     assert not lab.sim and clock.speed() == 1.0  # touched by opening
     assert abs(clock.time() - time.time()) < 1.0
+
+
+def test_abort_ends_a_hung_auto_start():
+    """2026-11-05: a bench auto start that never locked ignored Abort for
+    the full 600 s lock timeout; Abort must end it within a second or so
+    and close the port."""
+    import threading
+    import time
+    from bfield.devices.qzfm import QZFMSensor
+    from bfield.errors import Stopped
+
+    release = threading.Event()
+    closed = []
+
+    class Hung:
+        def __init__(self):
+            self.ser = self
+
+        def close(self):
+            closed.append(True)
+            release.set()
+
+        def auto_start(self, **kw):
+            release.wait(30)
+
+    class Ctx:
+        def __init__(self):
+            self.stop = threading.Event()
+            self.said = []
+
+        def stop_requested(self):
+            return self.stop.is_set()
+
+        def say(self, *a):
+            self.said.append(a)
+
+        def progress(self, *a):
+            pass
+
+        def warn(self, msg):
+            self.said.append(("warn", msg))
+
+    ctx = Ctx()
+    s = QZFMSensor("X", ctx, lock_timeout=600.0, backend=Hung)
+    s.qzfm = Hung()
+    s.status = lambda: {"laser_lock": False, "cellT_lock": False,
+                        "laser_on": True, "cellT_err": 0.3}
+    threading.Timer(0.5, ctx.stop.set).start()
+    t0 = time.monotonic()
+    with pytest.raises(Stopped):
+        s.bringup()
+    assert time.monotonic() - t0 < 5
+    assert s.dead
+
+
+def test_led4_keeps_the_last_reported_state():
+    """2026-11-05: the physical LED4 stays lit after a zero but the GUI
+    dot went green only for the zero's final check. The vendor sets an
+    LED missing from one read to False; keep LED4's last reported code."""
+    QZFM = pytest.importorskip("QZFM").QZFM
+    from bfield.devices.qzfm import QZFMSensor, make_reads_decodable
+
+    reads = []
+
+    class Ser:
+        def reset_input_buffer(self):
+            pass
+
+        def read(self, n):
+            return reads.pop(0)
+
+    def frame(*codes):
+        return b"x\r\n" + b"\r\n".join(codes) + b"\r\nx"
+
+    q = QZFM()
+    q.ser = Ser()
+    make_reads_decodable(q)
+
+    class Ctx:
+        def warn(self, msg):
+            pass
+
+    s = QZFMSensor("X", Ctx(), backend=lambda: q)
+    s.qzfm = q
+    reads += [frame(b"|11", b"|21", b"|31", b"|40"),
+              frame(b"|11", b"|21", b"|31", b"|41"),
+              frame(b"|11", b"|21", b"|31"),           # no LED4 line
+              frame(b"|11", b"|21", b"|31", b"|40")]
+    assert [s._snapshot()["zeroed"] for _ in range(4)] == \
+        [False, True, True, False]

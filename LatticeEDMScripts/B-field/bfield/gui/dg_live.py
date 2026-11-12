@@ -37,6 +37,35 @@ DRAW_MIN_S = 1.0           # --plot: shortest gap between redraws (real s)
 PUMP_S = 0.03            # event-loop slice while waiting between polls
 LOOP_COLOURS = ["#1e88e5", "#e53935", "#43a047", "#fb8c00", "#8e24aa",
                 "#00897b", "#6d4c41", "#3949ab"]
+Z_NONE = "measured impedance |Z|: --"
+Z_TIP = ("The coil impedance the DG measured (its Ohm stream column). "
+         "The DG resets it while measuring, counts it up during the ramp, "
+         "settles it in the soak, then holds that value through the taper "
+         "and afterwards (bench streams 2026-11-06). So it is shown only "
+         "outside measuring/ramping. 2026-11-06 runs: 0.783 ohm at "
+         "25 Hz, 0.894 ohm at 10 Hz.")
+Z_UNSETTLED = (4, 5)     # measuring, ramping: the column is not a value
+Z_FLOOR_OHM = 1e-3       # the reset decays to ~1e-45: not a reading
+
+
+def z_held(Z, S):
+    """The DG's latest settled |Z| (ohm), or None: the last row outside
+    measuring/ramping with a real value."""
+    ok = (np.isfinite(Z) & (Z > Z_FLOOR_OHM)
+          & ~np.isin(S, Z_UNSETTLED))
+    idx = np.flatnonzero(ok)
+    return float(Z[idx[-1]]) if idx.size else None
+
+
+def z_text(Z, S):
+    z = z_held(Z, S)
+    last = S[-1] if S.size else np.nan
+    if z is None:
+        return Z_NONE
+    out = f"measured impedance |Z| {z:.3f} Ω"
+    if last in Z_UNSETTLED:
+        out += f" (from before; the DG is {PHASE_LABELS.get(int(last))})"
+    return out
 
 
 def _app():
@@ -59,6 +88,9 @@ class DgTraces(QWidget):
         self.label = QLabel("no degauss cycle yet")
         self.label.setWordWrap(True)
         lay.addWidget(self.label)
+        self.z_label = QLabel(Z_NONE)
+        self.z_label.setToolTip(Z_TIP)
+        lay.addWidget(self.z_label)
         glw = pg.GraphicsLayoutWidget()
         glw.setBackground("w")
         lay.addWidget(glw, 2)
@@ -92,6 +124,7 @@ class DgTraces(QWidget):
         self.I = np.empty(0)
         self.V = np.empty(0)
         self.S = np.empty(0)
+        self.Z = np.empty(0)
         self.rate = None
         self.t_first = None
         self.last_code = None
@@ -109,6 +142,7 @@ class DgTraces(QWidget):
         self.c_v.setData([], [])
         self._reset_cycle()
         self.label.setText("no degauss cycle yet")
+        self.z_label.setText(Z_NONE)
 
     def _clear_phase_lines(self):
         for line in self.phase_lines:
@@ -134,6 +168,7 @@ class DgTraces(QWidget):
         self.c_v.setPen(pg.mkPen(colour, width=1))
         self.title = title
         self.label.setText(title)
+        self.z_label.setText(Z_NONE)
 
     def add_rows(self, new, columns, draw=True):
         """Append stream rows to the cycle being drawn. draw=False only
@@ -148,6 +183,7 @@ class DgTraces(QWidget):
         self.I = np.concatenate([self.I, i])
         self.V = np.concatenate([self.V, v])
         self.S = np.concatenate([self.S, s])
+        self.Z = np.concatenate([self.Z, ohm_array(new, columns)])
         self.n += len(new)
         for k, code in phase_changes(s):
             if code == self.last_code:
@@ -162,6 +198,7 @@ class DgTraces(QWidget):
         peak = np.nanmax(np.abs(i)) if np.isfinite(i).any() else float("nan")
         self.label.setText(f"{self.title}    |    {phase}, "
                            f"|I| {peak:.2f} A, {self.n} rows")
+        self.z_label.setText(z_text(self.Z, self.S))
 
     def _phase_line(self, k, code):
         pg = self.pg
@@ -224,6 +261,20 @@ class DgTraces(QWidget):
                      or rate_from_taper(self.S, info.get("taper_s"))
                      or STREAM_ROW_HZ_NOMINAL)
         return True
+
+
+def ohm_array(rows, columns):
+    """The DG's |Z| column as floats (NaN where absent or unparseable)."""
+    from bfield.operations.degauss_cycle import find_ohm_column
+    zi = find_ohm_column(columns or [])
+    a = np.full(len(rows), np.nan)
+    if zi is not None:
+        for k, row in enumerate(rows):
+            try:
+                a[k] = float(row[zi])
+            except (TypeError, ValueError, IndexError):
+                pass
+    return a
 
 
 def stream_label(path):

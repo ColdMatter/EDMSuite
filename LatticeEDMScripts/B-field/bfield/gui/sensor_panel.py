@@ -33,20 +33,18 @@ STAGE_LOOK = {
     "stopped": ("#f1d4d7", "#7d3b42", "■"),
 }
 LEDS = (("laser_on", "laser on"), ("cellT_lock", "cell temp lock"),
-        ("laser_lock", "laser lock"), ("zeroed", "zeroing (LED4)"),
+        ("laser_lock", "laser lock"), ("zeroed", "field zeroed (LED4)"),
         ("master", "modulation master"))
-# LED4 is lit only while the field-zero loop runs: it reads 0 in every
-# record since Aug 2026 and at every calibrate, after a good zero. Off is
-# the normal state once zeroed, so it shows grey, not red (2026-11-04).
+# LED4 is off while the field-zero loop runs and lights once the zero
+# is done (watched on the bench, 2026-11-05), so off shows red as it did
+# before 2026-11-04.
 LED_TIPS = {
-    "zeroing": "The sensor's LED4. Lit only while the field-zero loop is "
-               "running; off (grey) once the zero has finished and the "
-               "compensation is held. The 'field zero' chip above says "
-               "whether this setup's zero passed.",
+    "zeroed": "The sensor's LED4. Off (red) before and during the field "
+              "zero; lit (green) once the sensor has zeroed the field.",
     "master": "The sensor's master flag (LED |5). Recorded as evidence "
               "only: it has contradicted the commanded roles before.",
 }
-NEUTRAL_WHEN_OFF = ("master", "zeroed")
+NEUTRAL_WHEN_OFF = ("master",)
 COMP_KEYS = (("B0_pT", "B0"), ("By_pT", "By"), ("Bz_pT", "Bz"))
 FACTOR_AXES = ("z", "y", "x")
 
@@ -143,8 +141,7 @@ class SensorCard(QFrame):
         self.leds = {}
         for key, label in LEDS:
             led = Led(label, off_is_bad=(key not in NEUTRAL_WHEN_OFF),
-                      tip=LED_TIPS.get("zeroing" if key == "zeroed"
-                                       else key, ""))
+                      tip=LED_TIPS.get(key, ""))
             self.leds[key] = led
             leds.addWidget(led)
         leds.addStretch(1)
