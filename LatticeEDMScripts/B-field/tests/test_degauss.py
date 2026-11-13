@@ -90,6 +90,49 @@ def test_qc_fails_closed_without_a_current_column():
     assert qc_metrics(rows, ["time", "x"])["verdict"] == "fail"
 
 
+def _dg_rows(taper_s, soak_s=0.0, cooldown_s=10.0, rate=50.0, amp=8.0):
+    """Synthetic DG stream: measuring 1 s, ramp 1 s, soak, linear taper,
+    cooldown; current is a 10 Hz sine under the envelope."""
+    import math
+    phases = [(4, 1.0), (5, 1.0), (6, soak_s), (7, taper_s), (8, cooldown_s)]
+    rows, k = [], 0
+    for code, secs in phases:
+        n = int(round(secs * rate))
+        for j in range(n):
+            if code in (5, 6):
+                env = amp
+            elif code == 7:
+                env = amp * (1 - j / n)
+            else:
+                env = 0.0
+            rows.append((env * math.sin(2 * math.pi * 10 * k / rate),
+                         code))
+            k += 1
+    return rows
+
+
+def test_qc_checks_taper_length_with_zero_soak():
+    # 0 s soak: the fixed 10 s cooldown anchors the rate (13 Nov 005/006)
+    cols = ["degauss.A", "status"]
+    exp = {"soaktime": 0.0, "duration": 100.0}
+    qc = qc_metrics(_dg_rows(100.0), cols, exp)
+    assert qc["verdict"] == "pass", qc["reasons"]
+    assert qc["stream_rate_hz"] == pytest.approx(50.0)
+    assert qc["taper_measured_s"] == pytest.approx(100.0, abs=0.1)
+    # a taper cut short is still caught
+    qc = qc_metrics(_dg_rows(60.0), cols, exp)
+    assert qc["verdict"] == "fail"
+    assert any("cut short" in r for r in qc["reasons"])
+
+
+def test_qc_zero_soak_without_cooldown_uses_measuring_phase():
+    cols = ["degauss.A", "status"]
+    qc = qc_metrics(_dg_rows(40.0, cooldown_s=0.0), cols,
+                    {"soaktime": 0.0, "duration": 100.0})
+    assert qc["stream_rate_hz"] == pytest.approx(50.0)
+    assert any("cut short" in r for r in qc["reasons"])
+
+
 # -- the waveform figure and the live window ---------------------------
 
 class FakeLive:

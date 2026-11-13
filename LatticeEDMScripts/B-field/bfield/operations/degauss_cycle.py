@@ -51,6 +51,7 @@ from bfield.analysis.dg_waveform import (cycle_title, figure_command,
 from bfield.constants import (DG_BENCH_FREQ_HZ, DG_RECIPE_AMP_A,
                               DG_TAPER_FALLBACK_S, dg_cycle_plan_s)
 from bfield.devices.degausser import (DG_FREQ_HARD_HZ, DG_OUTPUT_MAX_A,
+                                      DG_FIXED_PHASE_S,
                                       DG_OUTPUT_MAX_V, DG_PHASE_CODES,
                                       DG_PHASE_NAMES, DG_SOAK_HARD_S,
                                       DG_STATUS_TEXT, DG_TAPER_HARD_S,
@@ -170,9 +171,6 @@ def validate_settings(s):
         # parallel4 since 2026-08-13 (2026-08-19 review, M5)
         require(s.coil, "a run needs the coil label: the winding cannot be "
                 "recovered later (standing winding: parallel4)")
-        if s.soak < 1.0:
-            notes.append(f"soak {s.soak:g} s leaves the QC no rate anchor -- "
-                         f"taper length will be unverifiable (use >= 1 s)")
         glo, ghi = DG_TAPER_GUIDE_S
         if s.taper < DG_TAPER_FALLBACK_S:
             notes.append(f"taper {s.taper:g} s is below even the "
@@ -243,7 +241,8 @@ def qc_metrics(rows, columns, expected=None):
     Shape checks (monotonic envelope, terminal ~zero, no DC) run on
     drive-phase rows. A bound status column must also show no fault and
     a cooldown; with `expected`, the taper must last the commanded
-    duration (soak anchors the sample rate; bench 08-13 sec 1.1).
+    duration (soak anchors the sample rate, else the fixed cooldown or
+    measuring phase; bench 08-13 sec 1.1).
     Shape alone passes a cut taper (E-1) -- length and fault catch it."""
     if not rows:
         return None
@@ -330,8 +329,17 @@ def qc_metrics(rows, columns, expected=None):
         exp_dur = (expected or {}).get("duration")
         n_soak = codes.count(DG_PHASE_CODES["soaking"])
         n_taper = codes.count(DG_PHASE_CODES["running"])
-        if exp_soak and exp_soak > 0 and exp_dur and n_soak >= 8:
+        if exp_soak and exp_soak > 0 and n_soak >= 8:
             rate_hz = n_soak / float(exp_soak)
+        else:
+            # no usable soak (e.g. 0 s): the firmware's own fixed-length
+            # phases give the rate instead
+            for name, secs in DG_FIXED_PHASE_S.items():
+                n = codes.count(DG_PHASE_CODES[name])
+                if n >= 8 * secs:
+                    rate_hz = n / secs
+                    break
+        if rate_hz and exp_dur:
             taper_s = n_taper / rate_hz
             tol = max(0.05 * float(exp_dur), 1.0)
             # DG cannot extend its own taper: a long measurement means
@@ -350,9 +358,10 @@ def qc_metrics(rows, columns, expected=None):
             # never skip silently: an unusable soak anchor once scored a
             # cut cycle PASS (bench 08-14 F-3)
             reasons.append(
-                f"taper length unverifiable -- the commanded soak "
-                f"({exp_soak!r} s) gives the QC no usable rate anchor, "
-                f"so the cut-short gate did not run")
+                f"taper length unverifiable -- neither the commanded soak "
+                f"({exp_soak!r} s) nor the measuring/cooldown phases give "
+                f"the QC a usable rate anchor, so the cut-short gate did "
+                f"not run")
     elif expected is not None:
         reasons.append("cycle phases absent from the stream -- taper "
                        "length unverifiable")

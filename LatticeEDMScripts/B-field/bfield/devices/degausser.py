@@ -70,6 +70,9 @@ DG_STATUS_TEXT = {
 DG_STATUS_FAULT = -3        # over temperature: the one seen on the bench
 DG_PHASE_CODES = {"measuring": 4, "ramping": 5, "soaking": 6,
                   "running": 7, "cooldown": 8, "idle": 0}
+# phases the firmware times itself, whatever the waveform settings:
+# 1.000 s and 10.005 s in every Nov 2026 run (400 rows/s)
+DG_FIXED_PHASE_S = {"cooldown": 10.0, "measuring": 1.0}
 WAVEFORM_KEYS = ("current", "frequency", "soaktime", "duration")
 # the waveform stream's own settings, read by --status and recorded per run
 STREAM_KEYS = ("active", "decimation", "cutoff", "autocutoff")
