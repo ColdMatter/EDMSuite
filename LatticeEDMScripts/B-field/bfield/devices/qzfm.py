@@ -385,14 +385,25 @@ class QZFMSensor:
             return {"warm_start": True,
                     "skip_reason": "laser lock (LED3) and cell temperature "
                                    "lock (LED2) are already on"}
-        self.ctx.say("setup", "auto start"
+        rebooted = False
+        if not snap["laser_on"] and not force:
+            # a head that dropped dark after a good setup ignored auto
+            # start for 600 s; after a standby it locked in 155 s
+            # (2026-11-13 sensor 2)
+            self.ctx.say("setup", f"{self.display}: laser off -- reboot "
+                                  "before auto start")
+            self.standby()
+            self.ctx.sleep(STANDBY_VERIFY_WAIT_S)
+            rebooted = True
+        self.ctx.say("setup", f"{self.display}: auto start"
                      + (" (forced, already locked)" if force
                         else " (cold: 95-120 s is normal)"))
 
         # wall-clock only: auto_start holds the link lock throughout,
         # so the heartbeat cannot read anything fresh
         def beat(elapsed, remaining):
-            self.ctx.say("setup", f"  auto start {elapsed:.0f} s")
+            self.ctx.say("setup", f"  {self.display}: auto start "
+                                  f"{elapsed:.0f} s")
             self.ctx.progress(min(elapsed / 120.0, 1.0), "auto start")
 
         try:
@@ -427,10 +438,10 @@ class QZFMSensor:
                 f"cellT_err={snap['cellT_err']}, still so after "
                 f"{CELL_RELOCK_S:g} s)")
         if waited > 1.0:
-            self.ctx.say("setup", f"  cell temperature lock came back after "
-                                  f"{waited:.0f} s")
+            self.ctx.say("setup", f"  {self.display}: cell temperature lock "
+                                  f"came back after {waited:.0f} s")
         return {"warm_start": False, "skip_reason": None,
-                "lock_wait_s": waited}
+                "lock_wait_s": waited, "rebooted_first": rebooted}
 
     def standby(self):
         """Serial 'e': reboot to power-on state (laser + heater off)."""

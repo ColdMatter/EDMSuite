@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import math
 import os
+import threading
 from dataclasses import dataclass, field
 
 from bfield import clock
@@ -491,6 +492,34 @@ def heal(ctx, sensors, ss, session, why, checkpoint=None):
     return factors
 
 
+def bringup_all(sensors, force):
+    """Auto start every head at once (each has its own port), so a cold
+    start costs one lock time, not one per head. Waits for all of them;
+    then raises the first failure in sensor order. Returns {head: info}."""
+    infos, errors = {}, {}
+
+    def one(head, sensor):
+        try:
+            infos[head] = sensor.bringup(force=force)
+        except BaseException as e:      # Stopped too: re-raised below
+            errors[head] = e
+
+    if len(sensors) == 1:
+        head, sensor = next(iter(sensors.items()))
+        return {head: sensor.bringup(force=force)}
+    workers = [threading.Thread(target=one, args=(h, s), daemon=True,
+                                name=f"bringup-{h}")
+               for h, s in sensors.items()]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    for head in sensors:
+        if head in errors:
+            raise errors[head]
+    return infos
+
+
 def run_setup(ctx, lab, sensors, ss, session, checkpoint=None):
     """Bring every head to zeroed, calibrated, recording proved.
 
@@ -544,16 +573,18 @@ def run_setup(ctx, lab, sensors, ss, session, checkpoint=None):
 
     st.start("auto start")
     details = []
+    ctx.check_stop()
+    stage(ctx, sensors, "auto start", "running",
+          "cold start: 95-120 s is normal")
+    infos = bringup_all(sensors, ss.force_start)
     for head, sensor in sensors.items():
-        ctx.check_stop()
-        stage(ctx, [head], "auto start", "running",
-              "cold start: 95-120 s is normal")
-        info = sensor.bringup(force=ss.force_start)
+        info = infos[head]
         warm = bool(info.get("warm_start"))
         stage(ctx, [head], "auto start", "skipped" if warm else "passed",
               info.get("skip_reason") or "laser + cell locked")
         setup["heads"][head]["warm_start"] = warm
         setup["heads"][head]["lock_wait_s"] = info.get("lock_wait_s")
+        setup["heads"][head]["rebooted_first"] = info.get("rebooted_first")
         detail = info.get("skip_reason") or "laser + cell locked"
         details.append(f"{tag(head)}{'skipped -- ' if warm and two else ''}"
                        f"{detail}")

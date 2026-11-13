@@ -158,6 +158,102 @@ def test_abort_ends_a_hung_auto_start():
     assert s.dead
 
 
+class _BringCtx:
+    def __init__(self):
+        self.said = []
+
+    def stop_requested(self):
+        return False
+
+    def say(self, *a):
+        self.said.append(a)
+
+    def progress(self, *a):
+        pass
+
+    def warn(self, msg):
+        self.said.append(("warn", msg))
+
+    def sleep(self, s):
+        pass
+
+
+def _fake_head(order, laser_on, lock_s=0.0, fail=None):
+    """A QZFMSensor whose package calls are faked: records reboot /
+    auto start in `order`, locks after lock_s."""
+    import time
+    from bfield.devices.qzfm import QZFMSensor
+
+    class Pkg:
+        def __init__(self):
+            self.ser = self
+            self.locked = False
+
+        def close(self):
+            pass
+
+        def reboot(self):
+            order.append(("reboot", name))
+
+        def auto_start(self, **kw):
+            order.append(("auto start", name))
+            time.sleep(lock_s)
+            if fail:
+                raise fail
+            self.locked = True
+
+    name = f"h{len(order)}-{laser_on}"
+    s = QZFMSensor("X", _BringCtx(), lock_timeout=60.0, backend=Pkg)
+    s.qzfm = Pkg()
+    s.status = lambda: {"laser_lock": s.qzfm.locked,
+                        "cellT_lock": s.qzfm.locked,
+                        "laser_on": laser_on or s.qzfm.locked,
+                        "cellT_err": 0.3}
+    return s, name
+
+
+def test_a_dark_head_is_rebooted_before_auto_start():
+    """2026-11-13: sensor 2 dropped dark after a good setup and ignored
+    auto start for 600 s; after a standby it locked in 155 s."""
+    order = []
+    s, name = _fake_head(order, laser_on=False)
+    info = s.bringup()
+    assert order == [("reboot", name), ("auto start", name)]
+    assert info["rebooted_first"] is True
+
+
+def test_a_head_already_lasing_is_not_rebooted():
+    order = []
+    s, name = _fake_head(order, laser_on=True)
+    info = s.bringup()
+    assert order == [("auto start", name)]
+    assert info["rebooted_first"] is False
+
+
+def test_heads_auto_start_in_parallel():
+    import time
+    from bfield.operations.sensor_setup import bringup_all
+    order = []
+    heads = {}
+    for k in range(4):
+        heads[f"s{k + 1}"], _ = _fake_head(order, laser_on=True, lock_s=0.5)
+    t0 = time.monotonic()
+    infos = bringup_all(heads, force=False)
+    assert time.monotonic() - t0 < 1.5           # not 4 x 0.5 s
+    assert set(infos) == set(heads)
+
+
+def test_parallel_auto_start_reports_the_failed_head_after_all_finish():
+    from bfield.errors import SensorError
+    from bfield.operations.sensor_setup import bringup_all
+    order = []
+    ok, _ = _fake_head(order, laser_on=True, lock_s=0.3)
+    bad, _ = _fake_head(order, laser_on=True, fail=SensorError("no lock"))
+    with pytest.raises(SensorError, match="no lock"):
+        bringup_all({"s1": ok, "s2": bad}, force=False)
+    assert ok.qzfm.locked                        # s1 was not cut off
+
+
 def test_led4_keeps_the_last_reported_state():
     """2026-11-05: the physical LED4 stays lit after a zero but the GUI
     dot went green only for the zero's final check. The vendor sets an
