@@ -13,7 +13,7 @@
 number = 1
 label = "Z3D0-AB3Q"
 usb_serial = "A10QHMQMA"
-location = ""
+location = "1"
 z_input = "ai0"
 y_input = "ai1"
 
@@ -21,6 +21,22 @@ y_input = "ai1"
 number = 2
 label = "Z3D0-AB3S"
 usb_serial = "A10QHJ1ZA"
-location = ""
+location = "2"
 z_input = "ai2"
 y_input = "ai3"
+
+[[sensors]]
+number = 3
+label = "Z3D0-AB3R"
+usb_serial = "A10QHJ21A"
+location = "3"
+z_input = "ai4"
+y_input = "ai5"
+
+[[sensors]]
+number = 4
+label = "Z3D0-AB3P"
+usb_serial = "A10QHJ1YA"
+location = "4"
+z_input = "ai6"
+y_input = "ai7"
