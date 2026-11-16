@@ -17,7 +17,7 @@ def test_config_sensors_and_aliases():
     from bfield import heads
     cfg = load_config()
     s = load_sensors(cfg)
-    assert [x.number for x in s] == [1, 2]
+    assert [x.number for x in s] == [1, 2, 3, 4]
     assert s[0].label == "Z3D0-AB3Q" and s[0].usb_serial == "A10QHMQMA"
     assert heads.same_head("A10QHJ1ZA", "Z3D0-AB3S")
 
@@ -35,7 +35,8 @@ def test_each_sensor_uses_its_own_inputs():
     assert info[0]["inputs"] == {"z": "ai2", "y": "ai3"}
     assert info[0]["sensor"] == "s2"
     assert info[0]["channels"] == ["s2z", "s2y"]
-    assert "sensor 2 (Z3D0-AB3S) -> DAQ ai2 (Z), ai3 (Y)" in sel.plug_lines()[0]
+    assert "sensor 2 (Z3D0-AB3S, 2) -> DAQ ai2 (Z), ai3 (Y)" in \
+        sel.plug_lines()[0]
 
 
 def test_axes_to_record():
@@ -69,12 +70,12 @@ def test_a_sensor_wired_for_one_axis():
 def test_refusals():
     cfg = load_config()
     with pytest.raises(ConfigError):
-        Selection(cfg, [3])                       # not configured
+        Selection(cfg, [9])                       # not configured
     with pytest.raises(ConfigError):
         parse_numbers("1,1")
     more = with_overrides(cfg, {})
     more["sensors"] = cfg["sensors"] + [
-        {"number": 3, "label": "Z3D0-XXXX", "usb_serial": "A10QHXXXXA",
+        {"number": 5, "label": "Z3D0-XXXX", "usb_serial": "A10QHXXXXA",
          "z_input": "ai0"}]
     many = with_overrides(cfg, {"daq": {"model": "pcie6321"}})
     many["sensors"] = [
@@ -87,16 +88,16 @@ def test_refusals():
                       for r in many["sensors"][:5]]
     with pytest.raises(ConfigError, match="USB-6008 has 4 inputs"):
         Selection(few, [1, 2, 3, 4, 5])           # four DAQ inputs
-    # sensors 1 and 3 share ai0: fine in the list, refused together
+    # sensors 1 and 5 share ai0: fine in the list, refused together
     from bfield.sensors import input_sharing
     assert any("ai0" in n for n in input_sharing(load_sensors(more)))
     with pytest.raises(ConfigError, match="ai0 is wired to both"):
-        Selection(more, [1, 3])
+        Selection(more, [1, 5])
     nowire = with_overrides(cfg, {})
     nowire["sensors"] = cfg["sensors"] + [
-        {"number": 4, "label": "Z3D0-WWWW", "usb_serial": "A10QHWWWWA"}]
+        {"number": 6, "label": "Z3D0-WWWW", "usb_serial": "A10QHWWWWA"}]
     with pytest.raises(ConfigError, match="no DAQ inputs"):
-        Selection(nowire, [4])
+        Selection(nowire, [6])
     bad = with_overrides(cfg, {"daq": {"model": "pcie6321"}})
     bad["sensors"] = [dict(cfg["sensors"][0], z_input="ai8")]
     with pytest.raises(ConfigError, match="ai8"):
@@ -119,30 +120,30 @@ def test_location_is_shown():
     assert display_of(rec) == "sensor 4 (Z3D0-AB3Q, north end)"
 
 
-def test_a_third_sensor_runs_in_the_simulator(sim_lab, tmp_path):
+def test_a_new_sensor_runs_in_the_simulator(sim_lab, tmp_path):
     """A sensor added to the config gets a simulated head; chosen alone it
     sits in slot 1, and every record says which head it was."""
     ctx, lab = sim_lab(60.0)
     lab.config["sensors"] = lab.config["sensors"] + [
-        {"number": 3, "label": "Z3D0-NEW1", "usb_serial": "A10QHNEW1A",
+        {"number": 5, "label": "Z3D0-NEW1", "usb_serial": "A10QHNEW1A",
          "location": "lid", "z_input": "ai0", "y_input": "ai1"}]
     from bfield.devices.simulated import World
     lab.world = World(lab.world.path, sensors=load_sensors(lab.config))
-    plan = QZFMPlan.for_sensors(lab.config, [3], seconds=10,
-                                outdir=str(tmp_path / "s3"))
+    plan = QZFMPlan.for_sensors(lab.config, [5], seconds=10,
+                                outdir=str(tmp_path / "s5"))
     assert QZFMSession(ctx, lab, plan).record() == 0
     meta_path = glob.glob(os.path.join(plan.outdir, "R01_*",
                                        "*.meta.json"))[0]
     meta = json.load(open(meta_path))
-    assert meta["sensor_info"][0]["number"] == 3
+    assert meta["sensor_info"][0]["number"] == 5
     assert meta["sensor_info"][0]["location"] == "lid"
-    assert meta["channels"]["s3z"].endswith("ai0")
-    assert meta["sensor_ids"] == {"s3": "A10QHNEW1A"}
+    assert meta["channels"]["s5z"].endswith("ai0")
+    assert meta["sensor_ids"] == {"s5": "A10QHNEW1A"}
     run_dir = os.path.dirname(meta_path)
-    assert glob.glob(os.path.join(run_dir, "*_S3Z_pT.txt"))
-    assert os.path.exists(os.path.join(run_dir, "house_S3.csv"))
+    assert glob.glob(os.path.join(run_dir, "*_S5Z_pT.txt"))
+    assert os.path.exists(os.path.join(run_dir, "house_S5.csv"))
     lines = [m for _t, m, _l in ctx.ui.lines]
-    assert any("sensor 3 (Z3D0-NEW1, lid) -> DAQ ai0 (Z)" in m for m in lines)
+    assert any("sensor 5 (Z3D0-NEW1, lid) -> DAQ ai0 (Z)" in m for m in lines)
 
 
 def test_sensors_file_round_trip(tmp_path):

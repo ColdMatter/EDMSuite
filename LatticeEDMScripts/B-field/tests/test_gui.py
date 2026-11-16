@@ -303,12 +303,13 @@ def test_master_choice_and_manage_sensors(app, tmp_path):
         for col, pin in ((3, "ai0"), (4, "ai1")):
             box = dlg.table.cellWidget(r, col)
             box.setCurrentIndex(box.findData(pin))
-        assert "ai0 is used by sensor 1 Z and sensor 3 Z" in \
+        assert "ai0 is used by sensor 1 Z and sensor 5 Z" in \
             dlg.sharing.text()
         ports, simulated = w.scan_usb()
         assert simulated and usb in [p[1] for p in ports]
-        picker = PortPicker(dlg, ports, {"A10QHMQMA": "sensor 1",
-                                         "A10QHJ1ZA": "sensor 2"}, True)
+        owned = {x.usb_serial: f"sensor {x.number}"
+                 for x in load_sensors(w.config)}
+        picker = PortPicker(dlg, ports, owned, True)
         assert picker.chosen() == usb            # the unowned port
         dlg.table.item(r, 2).setText(picker.chosen())
         dlg.save()
@@ -318,13 +319,13 @@ def test_master_choice_and_manage_sensors(app, tmp_path):
         assert "Z3D0-NEW9" in saved and usb in saved
         assert [it for it in range(f.pick.list.count())
                 if "Z3D0-NEW9" in f.pick.list.item(it).text()]
-        # and it records in the simulator, alone, as sensor 3
-        f.pick.set_numbers([3])
+        # and it records in the simulator, alone, as sensor 5
+        f.pick.set_numbers([5])
         f.quick_test()
         w.speed.setValue(60)
         w.start()
         assert wait_done(app, w, 180) == 0
-        assert "Sensor 3" in w.sensor_panel.cards["s3"].findChildren(
+        assert "Sensor 5" in w.sensor_panel.cards["s5"].findChildren(
             QtWidgets.QLabel)[0].text()
     finally:
         clock.set_speed(1.0)
