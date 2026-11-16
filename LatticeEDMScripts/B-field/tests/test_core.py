@@ -289,3 +289,54 @@ def test_led4_keeps_the_last_reported_state():
               frame(b"|11", b"|21", b"|31", b"|40")]
     assert [s._snapshot()["zeroed"] for _ in range(4)] == \
         [False, True, True, False]
+
+
+def test_master_led_raw_lines_are_kept_and_printed():
+    """Nov 2026: the |5x master flag never matched the commanded roles,
+    and a missing line reads as "not master". Setup records and prints
+    the raw |5x lines each head sent after the role command."""
+    QZFM = pytest.importorskip("QZFM").QZFM
+    from bfield.devices.qzfm import QZFMSensor, make_reads_decodable
+    from bfield.operations.sensor_setup import apply_sync_roles
+
+    def frame(*codes):
+        return b"x\r\n" + b"\r\n".join(codes) + b"\r\nx"
+
+    said = []
+
+    class Ctx:
+        def warn(self, msg):
+            pass
+
+        def say(self, tag, msg):
+            said.append(msg)
+
+    def head(name, reads):
+        class Ser:
+            def reset_input_buffer(self):
+                pass
+
+            def read(self, n):
+                return reads.pop(0) if reads else b""
+
+            def write(self, data):
+                return len(data)
+
+        q = QZFM()
+        q.ser = Ser()
+        make_reads_decodable(q)
+        s = QZFMSensor(name, Ctx(), backend=lambda: q)
+        s.qzfm = q
+        s._call = lambda fn, timeout, what: fn()
+        return s
+
+    s1 = head("s1", [frame(b"|11", b"|21")])              # no |5 line
+    s2 = head("s2", [frame(b"|11", b"|51", b"|21")])
+    assert s2.take_master_codes() == []     # nothing read yet
+    setup = {}
+    apply_sync_roles(Ctx(), {"s1": s1, "s2": s2}, "master-slave", setup)
+    assert setup["sync_roles"] == {"s1": "master", "s2": "slave"}
+    assert setup["sync_roles_led"] == {"s1": False, "s2": True}
+    assert setup["sync_roles_led_raw"] == {"s1": [], "s2": ["|51"]}
+    assert "(raw: no |5 line read)" in said[-1]
+    assert "(raw: b'|51')" in said[-1]

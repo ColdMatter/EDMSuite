@@ -397,32 +397,46 @@ def apply_sync_roles(ctx, sensors, spec, setup=None, master_head=None):
         roles = {h: True for h in heads}
     else:
         raise ConfigError(f"sync: unknown role plan {spec!r}")
+    def take_raw(head):
+        take = getattr(sensors[head], "take_master_codes", None)
+        return list(take()) if take is not None else []
+    for head in roles:
+        take_raw(head)          # drop |5x lines read before the command
     for head, is_master in roles.items():
         sensors[head].set_master(is_master)
-    led = {}
+    led, raw = {}, {}
     for head in roles:
         try:
             led[head] = bool(sensors[head].status().get("master"))
         except SensorError:
             led[head] = None
+        raw[head] = take_raw(head)
     # messages name the sensor ("sensor 1"); the ledger keeps the heads
     def short(h):
         return getattr(sensors[h], "display", h).split(" (")[0]
 
     def flag(v):
         return "?" if v is None else "master" if v else "not master"
+
+    def raw_words(codes):
+        return (" ".join(repr(c) for c in codes) if codes
+                else "no |5 line read")
     words = ", ".join(f"{short(h)} {'master' if m else 'slave'}"
                       for h, m in roles.items())
     if setup is not None:
         setup["sync_roles"] = {h: ("master" if m else "slave")
                                for h, m in roles.items()}
         setup["sync_roles_led"] = led
+        setup["sync_roles_led_raw"] = {
+            h: [c.decode("ascii", "replace") for c in codes]
+            for h, codes in raw.items()}
     ctx.say("setup", "modulation roles set: "
             + ", ".join(f"{getattr(sensors[h], 'display', h)} = "
                         f"{'master (command 78)' if m else 'slave (command 73)'}"
                         for h, m in roles.items())
             + " (QuSpin support 2026-08-06) -- LED master flag now reads "
-            + ", ".join(f"{short(h)} {flag(led[h])}" for h in led))
+            + ", ".join(f"{short(h)} {flag(led[h])} (raw: "
+                        f"{raw_words(raw[h])})" for h in led))
     return f", sync {words}"
 
 

@@ -112,6 +112,11 @@ _HIGH_BYTES = bytes.maketrans(bytes(range(0x80, 0x100)), b"?" * 128)
 # for the zero's final check (2026-11-05), so the sensor apparently does
 # not repeat its LED4 line in every read. Track the last |4x code seen.
 _LED4_CODE = re.compile(rb"\|4([01])")
+# The modulation-master LED line (|50 / |51) exactly as it came off the
+# wire. The flag never matched the commanded roles in Nov 2026 and a
+# missing line reads as "not master", so setup prints these raw lines.
+_MASTER_CODE = re.compile(rb"\|5[^\r\n|~]*")
+MASTER_CODES_KEEP = 50
 
 
 def make_reads_decodable(q):
@@ -127,6 +132,7 @@ def make_reads_decodable(q):
         return
     inner = ser.read
     ser._led4 = None
+    ser._master_codes = []
 
     def read(size=1):
         data = inner(size)
@@ -135,6 +141,10 @@ def make_reads_decodable(q):
             seen = _LED4_CODE.findall(data)
             if seen:
                 ser._led4 = seen[-1] == b"1"
+            codes = _MASTER_CODE.findall(data)
+            if codes:
+                ser._master_codes.extend(codes)
+                del ser._master_codes[:-MASTER_CODES_KEEP]
         return data
 
     ser.read = read
@@ -326,6 +336,19 @@ class QZFMSensor:
         if last is not None:
             return bool(last)
         return bool(led.get("field zeroed (LED4)", False))
+
+    def take_master_codes(self):
+        """The raw |5x lines (modulation-master LED) read on this link
+        since the last call, oldest first, as bytes; then forgets them.
+        Empty when the sensor sent none (the vendor flag then reads
+        False) or the link has no raw-read hook (the simulator)."""
+        ser = getattr(self.qzfm, "ser", None)
+        codes = getattr(ser, "_master_codes", None)
+        if not codes:
+            return []
+        out = list(codes)
+        codes.clear()
+        return out
 
     def _snapshot(self):
         q = self.qzfm
