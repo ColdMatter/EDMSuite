@@ -340,3 +340,30 @@ def test_master_led_raw_lines_are_kept_and_printed():
     assert setup["sync_roles_led_raw"] == {"s1": [], "s2": ["|51"]}
     assert "(raw: no |5 line read)" in said[-1]
     assert "(raw: b'|51')" in said[-1]
+
+
+def test_roles_send_heater_sync_then_modulation_bytes():
+    """QuSpin 2026-11: 78/73 (N/I) are the heater sync; the modulation
+    master/slave is 113/114 (q/r). Both go out, heater sync first."""
+    from bfield.devices.qzfm import QZFMSensor
+
+    sent = []
+
+    class Ser:
+        def write(self, data):
+            sent.append(bytes(data))
+            return len(data)
+
+    class Q:
+        ser = Ser()
+
+    class Ctx:
+        def warn(self, msg):
+            pass
+
+    s = QZFMSensor("X", Ctx(), backend=lambda: Q())
+    s.qzfm = Q()
+    s._call = lambda fn, timeout, what: fn()
+    s.set_master(True)
+    s.set_master(False)
+    assert sent == [b"N", b"q", b"I", b"r"]

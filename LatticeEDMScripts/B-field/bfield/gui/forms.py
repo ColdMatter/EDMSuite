@@ -110,10 +110,10 @@ class SensorPicker(QWidget):
         mrow.addWidget(QLabel("Modulation master:"))
         self.master_box = QComboBox()
         self.master_box.setToolTip(
-            "With two or more sensors one drives the modulation (command "
-            "78) and the others follow (command 73; QuSpin: one master per "
-            "bench). This only decides which head gets the master command, "
-            "not where it plugs in.")
+            "With two or more sensors one is master (heater sync command "
+            "78, modulation command 113) and the others follow (73, 114; "
+            "QuSpin: one master per bench). This only decides which head "
+            "gets the master commands, not where it plugs in.")
         self.master_box.currentIndexChanged.connect(lambda *_: None)
         mrow.addWidget(self.master_box, 1)
         lay.addWidget(self.master_row)

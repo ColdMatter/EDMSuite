@@ -355,8 +355,10 @@ class FakeQZFMPackage:
                 f"{v:.2f} ({a})" for a, v in cal.items())
             # the reply arrives alone on a quiet line, ~10 s later
             ser.queue(b"#" + text.encode() + b"\r\n", 10.0)
-        elif data in (b"N", b"I"):
-            self._set(master=(data == b"N"))
+        elif data in (b"N", b"I"):          # heater sync (78 / 73)
+            self._set(heater_master=(data == b"N"))
+        elif data in (b"q", b"r"):          # modulation role (113 / 114)
+            self._set(master=(data == b"q"))
 
     def read_data(self, seconds, axis="z"):
         n = max(int(200 * seconds), 1)

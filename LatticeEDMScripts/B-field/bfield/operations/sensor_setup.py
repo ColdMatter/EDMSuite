@@ -366,20 +366,23 @@ def resolve_sync(ctx, ss, sensors):
     if len(sensors) > 1:
         ctx.say("sync", "several sensors default to master-slave (QuSpin "
                         "support 2026-08-06; free-running pairs silenced "
-                        "calibrate on this bench 5/5, and 78/73 removed the "
-                        "slave's sub-Hz sine 2026-10-15). sync = none "
-                        "disables")
+                        "calibrate on this bench 5/5, and the heater sync "
+                        "78/73 removed the slave's sub-Hz sine 2026-10-15; "
+                        "modulation roles 113/114 per QuSpin 2026-11). "
+                        "sync = none disables")
         return "master-slave"
     return "none"
 
 
 def apply_sync_roles(ctx, sensors, spec, setup=None, master_head=None):
-    """Set the modulation master/slave roles (commands 78/73).
+    """Set the master/slave roles: heater sync (commands 78/73) and
+    modulation (113/114), per QuSpin support 2026-11.
 
     Free-running pairs silenced calibrate on this bench 5/5 (2026-08-05/
     06); single-head parsed 6/6. The LED |50/|51 flag is read back and
-    recorded as evidence, not a gate (it contradicted the commanded roles
-    once). `none` sends nothing; `independent` is for measuring the beat.
+    recorded as evidence, not a gate (it never matched the roles while
+    only 78/73 were sent). `none` sends nothing; `independent` is for
+    measuring the beat.
     """
     if spec == "none":
         return ""
@@ -430,11 +433,12 @@ def apply_sync_roles(ctx, sensors, spec, setup=None, master_head=None):
         setup["sync_roles_led_raw"] = {
             h: [c.decode("ascii", "replace") for c in codes]
             for h, codes in raw.items()}
-    ctx.say("setup", "modulation roles set: "
+    ctx.say("setup", "roles set (heater sync + modulation): "
             + ", ".join(f"{getattr(sensors[h], 'display', h)} = "
-                        f"{'master (command 78)' if m else 'slave (command 73)'}"
+                        + ("master (commands 78, 113)" if m
+                           else "slave (commands 73, 114)")
                         for h, m in roles.items())
-            + " (QuSpin support 2026-08-06) -- LED master flag now reads "
+            + " (QuSpin support 2026-11) -- LED master flag now reads "
             + ", ".join(f"{short(h)} {flag(led[h])} (raw: "
                         f"{raw_words(raw[h])})" for h in led))
     return f", sync {words}"

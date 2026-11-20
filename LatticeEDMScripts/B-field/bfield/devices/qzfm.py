@@ -487,17 +487,31 @@ class QZFMSensor:
         self._call(lambda: self.qzfm.set_gain(gain), CALL_TIMEOUT_S, "gain")
 
     def set_master(self, is_master):
-        """Set the modulation clock role, raw bytes on the wire.
+        """Set the master/slave role: heater sync, then modulation.
 
-        QuSpin support 2026-08-06: command 78 (b'N') to the master, 73
-        (b'I') to the slave; not in the public command list. Do not
-        switch to the package's set_master (113/114): that pair was
-        measured NOT to fix the two-head calibrate silence. The LED
-        |50/|51 master flag is read back by the caller."""
+        QuSpin support 2026-11: 78 (b'N') / 73 (b'I') set only the
+        HEATER sync master / slave; the modulation master / slave is 113
+        (b'q') / 114 (b'r') (the package's set_master bytes). Until
+        2026-11-20 only 78/73 were sent, so the modulation roles were
+        never set. 78/73 are kept: they removed the slave's sub-Hz sine
+        on 2026-10-15. Raw bytes on the wire for both. The LED |50/|51
+        master flag is read back by the caller."""
+        self.set_heater_sync(is_master)
+        self.set_modulation_role(is_master)
+
+    def set_heater_sync(self, is_master):
+        """Heater sync master (command 78, b'N') or slave (73, b'I')."""
         cmd = b'N' if is_master else b'I'
         self._call(lambda: self.qzfm.ser.write(cmd), CALL_TIMEOUT_S,
-                   "modulation " + ("master (command 78)" if is_master
-                                    else "slave (command 73)"))
+                   "heater sync " + ("master (command 78)" if is_master
+                                     else "slave (command 73)"))
+
+    def set_modulation_role(self, is_master):
+        """Modulation master (command 113, b'q') or slave (114, b'r')."""
+        cmd = b'q' if is_master else b'r'
+        self._call(lambda: self.qzfm.ser.write(cmd), CALL_TIMEOUT_S,
+                   "modulation " + ("master (command 113)" if is_master
+                                    else "slave (command 114)"))
 
     def _zero_begin(self):
         self._call(
