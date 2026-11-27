@@ -161,6 +161,26 @@ def test_standby_confirms_dark(sim_lab, tmp_path):
     assert all(s["dark_confirmed"] for s in doc["standby"].values())
 
 
+def test_set_sync_applies_roles_and_watches(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    heads_on(lab)
+    p = plan(lab, tmp_path, "sync", device_name=TWO)
+    assert QZFMSession(ctx, lab, p).set_sync() == 0
+    doc = ledger(p, "qzfm_sync_session.json")
+    assert sorted(doc["setup"]["sync_roles"].values()) == ["master", "slave"]
+    watch = doc["setup"]["set_sync"]
+    assert set(watch["before"]) == set(watch["after"]) == {"s1", "s2"}
+    assert all(s["laser_lock"] for s in watch["after"].values())
+
+
+def test_set_sync_needs_two_sensors(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    heads_on(lab)
+    p = plan(lab, tmp_path, "sync1", device_name="A10QHMQMA")
+    assert QZFMSession(ctx, lab, p).set_sync() != 0
+    assert "two or more" in ledger(p, "qzfm_sync_session.json")["outcome"]
+
+
 def test_stop_during_record_keeps_the_meta(sim_lab, tmp_path):
     ctx, lab = sim_lab(20.0)
     heads_on(lab)

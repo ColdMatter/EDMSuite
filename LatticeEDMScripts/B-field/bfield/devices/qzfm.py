@@ -118,6 +118,21 @@ _LED4_CODE = re.compile(rb"\|4([01])")
 _MASTER_CODE = re.compile(rb"\|5[^\r\n|~]*")
 MASTER_CODES_KEEP = 50
 
+# TEST 2026-11-26: with 113 (master) / 114 (slave) per QuSpin's email,
+# the |5 LED read back inverted on 013/014/016 (slaves |51, master |50)
+# and S1 (slave) ran away in the field zero. True sends 114 to the master
+# and 113 to the slaves. Set back to False if it doesn't help.
+# 2026-11-27: off -- swapped, S1 still ran away (26/018, 27/001) and the
+# S4 slave ran away with cal 15.9 (27/003).
+SWAP_MODULATION_CMDS = False
+
+
+def modulation_cmd(is_master):
+    """(byte, command number) for the modulation role."""
+    if SWAP_MODULATION_CMDS:
+        is_master = not is_master
+    return (b'q', 113) if is_master else (b'r', 114)
+
 
 def make_reads_decodable(q):
     """Stop a noise byte on the wire from crashing the vendor package.
@@ -486,7 +501,7 @@ class QZFMSensor:
         # the package prints one message line here; tolerated
         self._call(lambda: self.qzfm.set_gain(gain), CALL_TIMEOUT_S, "gain")
 
-    def set_master(self, is_master):
+    def set_master(self, is_master, modulation=True):
         """Set the master/slave role: heater sync, then modulation.
 
         QuSpin support 2026-11: 78 (b'N') / 73 (b'I') set only the
@@ -495,9 +510,11 @@ class QZFMSensor:
         2026-11-20 only 78/73 were sent, so the modulation roles were
         never set. 78/73 are kept: they removed the slave's sub-Hz sine
         on 2026-10-15. Raw bytes on the wire for both. The LED |50/|51
-        master flag is read back by the caller."""
+        master flag is read back by the caller. modulation=False sends
+        only 78/73 (the pre-2026-11-20 behaviour; sync "heater-only")."""
         self.set_heater_sync(is_master)
-        self.set_modulation_role(is_master)
+        if modulation:
+            self.set_modulation_role(is_master)
 
     def set_heater_sync(self, is_master):
         """Heater sync master (command 78, b'N') or slave (73, b'I')."""
@@ -507,11 +524,12 @@ class QZFMSensor:
                                      else "slave (command 73)"))
 
     def set_modulation_role(self, is_master):
-        """Modulation master (command 113, b'q') or slave (114, b'r')."""
-        cmd = b'q' if is_master else b'r'
+        """Modulation master (command 113, b'q') or slave (114, b'r'),
+        unless SWAP_MODULATION_CMDS is set (see modulation_cmd)."""
+        cmd, num = modulation_cmd(is_master)
         self._call(lambda: self.qzfm.ser.write(cmd), CALL_TIMEOUT_S,
-                   "modulation " + ("master (command 113)" if is_master
-                                    else "slave (command 114)"))
+                   "modulation " + ("master" if is_master else "slave")
+                   + f" (command {num})")
 
     def _zero_begin(self):
         self._call(

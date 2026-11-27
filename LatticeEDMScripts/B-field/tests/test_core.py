@@ -342,6 +342,99 @@ def test_master_led_raw_lines_are_kept_and_printed():
     assert "(raw: b'|51')" in said[-1]
 
 
+def test_master_role_is_sent_before_the_slaves():
+    """2026-11-26: S1 set as slave before S2 became master ran away in the
+    field zero. The master now goes first, slaves after, in sensor order."""
+    from bfield.operations.sensor_setup import apply_sync_roles
+
+    order = []
+
+    class Head:
+        def __init__(self, name):
+            self.name = name
+
+        def set_master(self, is_master):
+            order.append((self.name, is_master))
+
+        def status(self):
+            return {}
+
+    class Ctx:
+        def warn(self, msg):
+            pass
+
+        def say(self, tag, msg):
+            pass
+
+    heads = {h: Head(h) for h in ("s1", "s2", "s3", "s4")}
+    apply_sync_roles(Ctx(), heads, "master-slave", {}, master_head="s2")
+    # every head cleared to master first, then the slaves
+    assert order == [("s1", True), ("s2", True), ("s3", True), ("s4", True),
+                     ("s1", False), ("s3", False), ("s4", False)]
+
+
+def test_heater_only_sends_slaves_73_without_114():
+    """2026-11-27: slaves lost lock as soon as 73 + 114 were sent;
+    heater-only is the pre-20-Nov behaviour (73 only to the slaves)."""
+    from bfield.operations.sensor_setup import apply_sync_roles
+
+    sent = []
+
+    class Head:
+        def __init__(self, name):
+            self.name = name
+
+        def set_master(self, is_master, modulation=True):
+            sent.append((self.name, is_master, modulation))
+
+        def status(self):
+            return {}
+
+    class Ctx:
+        def warn(self, msg):
+            pass
+
+        def say(self, tag, msg):
+            pass
+
+    setup = {}
+    apply_sync_roles(Ctx(), {h: Head(h) for h in ("s1", "s2")},
+                     "heater-only", setup)
+    assert sent == [("s1", True, True), ("s2", True, True),
+                    ("s2", False, False)]
+    assert setup["sync_roles"] == {"s1": "master", "s2": "slave"}
+
+
+def test_sync_none_clears_every_head_to_master():
+    """2026-11-27: an old slave role stuck in a head made standard setups
+    fail; none now clears every head to standalone master."""
+    from bfield.operations.sensor_setup import apply_sync_roles
+
+    order = []
+
+    class Head:
+        def __init__(self, name):
+            self.name = name
+
+        def set_master(self, is_master):
+            order.append((self.name, is_master))
+
+        def status(self):
+            return {}
+
+    class Ctx:
+        def warn(self, msg):
+            pass
+
+        def say(self, tag, msg):
+            pass
+
+    setup = {}
+    apply_sync_roles(Ctx(), {"s1": Head("s1")}, "none", setup)
+    assert order == [("s1", True)]
+    assert setup["sync_cleared"] and setup["sync_roles"] == {"s1": "master"}
+
+
 def test_roles_send_heater_sync_then_modulation_bytes():
     """QuSpin 2026-11: 78/73 (N/I) are the heater sync; the modulation
     master/slave is 113/114 (q/r). Both go out, heater sync first."""
@@ -366,4 +459,5 @@ def test_roles_send_heater_sync_then_modulation_bytes():
     s._call = lambda fn, timeout, what: fn()
     s.set_master(True)
     s.set_master(False)
-    assert sent == [b"N", b"q", b"I", b"r"]
+    from bfield.devices.qzfm import modulation_cmd
+    assert sent == [b"N", modulation_cmd(True)[0], b"I", modulation_cmd(False)[0]]

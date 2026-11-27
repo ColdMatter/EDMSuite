@@ -51,6 +51,9 @@ def build_parser():
                    help="bring up + zero + calibrate + guard record")
     m.add_argument("--zero", action="store_true",
                    help="re-zero + re-calibrate a warm sensor")
+    m.add_argument("--set-sync", action="store_true",
+                   help="apply master-slave to sensors already set up one "
+                        "by one (--setup --sync none), then watch 30 s")
     m.add_argument("--record", "--run", dest="record", action="store_true",
                    help="setup, then one record")
     m.add_argument("--stream", type=float, default=None, metavar="SECONDS",
@@ -104,7 +107,7 @@ def build_parser():
     p.add_argument("--log", default=None)
     p.add_argument("--child-console", action="store_true")
     p.add_argument("--sync", default=None,
-                   choices=("none", "master-slave", "independent"))
+                   choices=("none", "master-slave", "heater-only"))
     p.add_argument("--zero-shift-warn", type=float, default=None)
     p.add_argument("--stream-sensor", type=int, default=None,
                    help="--stream with several --sensors: which one "
@@ -132,12 +135,14 @@ def plan_from(args, config, **kw):
 def main(argv=None):
     args = build_parser().parse_args(argv)
     modes = [m for m in ("list_ports", "sensors_list", "status", "setup",
-                         "zero", "record", "standby") if getattr(args, m)]
+                         "zero", "set_sync", "record", "standby")
+             if getattr(args, m)]
     if args.stream is not None:
         modes.append("stream")
     if len(modes) != 1:
         raise ConfigError("pick exactly one mode: --list-ports/"
-                          "--sensors-list/--status/--setup/--zero/--record/"
+                          "--sensors-list/--status/--setup/--zero/--set-sync/"
+                          "--record/"
                           "--stream/--standby")
     mode = modes[0]
     if mode == "sensors_list":
@@ -179,7 +184,7 @@ def main(argv=None):
         stream_head=(None if args.stream_sensor is None
                      else f"s{args.stream_sensor}"),
         stream_seconds=args.stream)
-    old_mode = {"record": "run"}.get(mode, mode)
+    old_mode = {"record": "run", "set_sync": "sync"}.get(mode, mode)
     if args.validate_only:
         validate(plan, old_mode)
         print("[ok] arguments accepted", flush=True)
@@ -207,6 +212,7 @@ def main(argv=None):
         return 0
     return {"setup": session.setup, "zero": session.zero,
             "record": session.record, "stream": session.stream,
+            "set_sync": session.set_sync,
             "standby": session.standby}[mode]()
 
 

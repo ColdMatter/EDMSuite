@@ -41,7 +41,7 @@ from bfield.sensors import (Selection, default_map, display_of,
 DEVICE_NAME_EXAMPLE_TWO = "s1:A10QHMQMA,s2:A10QHJ1ZA"
 # exit 0 with no readable meta.json: samples exist, provenance does not
 NO_META_EXIT = 40
-MODES = ("status", "setup", "zero", "run", "stream", "standby")
+MODES = ("status", "setup", "zero", "sync", "run", "stream", "standby")
 
 
 @dataclass
@@ -284,11 +284,11 @@ def validate(plan, mode):
                         ("settle", plan.settle)):
         require(value is None or math.isfinite(value),
                 f"{name} must be a finite number (got {value!r})")
-    if plan.sync == "master-slave":
+    if plan.sync in ("master-slave", "heater-only"):
         require(len(heads) >= 2,
                 "master-slave needs two or more sensors (one drives the "
                 "modulation, the others follow)")
-    require(plan.sync in (None, "none", "master-slave", "independent"),
+    require(plan.sync in (None, "none", "master-slave", "heater-only"),
             f"sync: unknown role plan {plan.sync!r}")
     require(plan.settle is None or plan.settle >= 0,
             "settle must be zero or positive")
@@ -532,6 +532,14 @@ class QZFMSession:
             ops.zero_and_calibrate(self.ctx, self.sensors, ss, self.session)
             return 0
         return self._run("zero", body)
+
+    def set_sync(self):
+        """Apply master-slave to heads already set up one by one."""
+        def body():
+            ss = self.plan.setup_settings(self.sensors)
+            ops.set_sync(self.ctx, self.sensors, ss, self.session)
+            return 0
+        return self._run("sync", body)
 
     def standby(self):
         def body():

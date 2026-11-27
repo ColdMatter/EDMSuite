@@ -374,6 +374,11 @@ def resolve_sync(ctx, ss, sensors):
     return "none"
 
 
+def _modulation_num(is_master):
+    from bfield.devices.qzfm import modulation_cmd
+    return modulation_cmd(is_master)[1]
+
+
 def apply_sync_roles(ctx, sensors, spec, setup=None, master_head=None):
     """Set the master/slave roles: heater sync (commands 78/73) and
     modulation (113/114), per QuSpin support 2026-11.
@@ -381,13 +386,20 @@ def apply_sync_roles(ctx, sensors, spec, setup=None, master_head=None):
     Free-running pairs silenced calibrate on this bench 5/5 (2026-08-05/
     06); single-head parsed 6/6. The LED |50/|51 flag is read back and
     recorded as evidence, not a gate (it never matched the roles while
-    only 78/73 were sent). `none` sends nothing; `independent` is for
-    measuring the beat.
+    only 78/73 were sent).
+
+    Every head is first cleared to standalone master (78 + 113), so an
+    old slave setting can't survive into the field zero (user request
+    2026-11-27: a stuck role made standard setups fail). The QZFM has
+    no dedicated "clear roles" command. `none` stops after the clear;
+    `master-slave` then sets the slaves (73 + 114); `heater-only` sets
+    them with 73 alone, as before 2026-11-20 (user request 2026-11-27:
+    since 113/114 were added, slaves lose lock as soon as they are set).
     """
-    if spec == "none":
-        return ""
     heads = list(sensors)
-    if spec == "master-slave":
+    if spec == "none":
+        roles = {h: True for h in heads}
+    elif spec in ("master-slave", "heater-only"):
         if len(heads) < 2:
             raise ConfigError("master-slave needs two or more sensors (one "
                               "drives the modulation, the others follow)")
@@ -396,8 +408,6 @@ def apply_sync_roles(ctx, sensors, spec, setup=None, master_head=None):
             raise ConfigError(f"master {master!r} is not one of the heads "
                               f"{heads}")
         roles = {h: h == master for h in heads}
-    elif spec == "independent":
-        roles = {h: True for h in heads}
     else:
         raise ConfigError(f"sync: unknown role plan {spec!r}")
     def take_raw(head):
@@ -405,8 +415,22 @@ def apply_sync_roles(ctx, sensors, spec, setup=None, master_head=None):
         return list(take()) if take is not None else []
     for head in roles:
         take_raw(head)          # drop |5x lines read before the command
+    # clear: every head standalone master, removing any old slave role
+    for head in heads:
+        sensors[head].set_master(True)
+    ctx.say("setup", "roles cleared: every sensor standalone master "
+                     "(commands 78, " f"{_modulation_num(True)})")
+    if setup is not None:
+        setup["sync_cleared"] = True
+    # then the slaves, after the master exists (2026-11-26: S1 ran away
+    # as a slave set before the master)
+    modulation = spec != "heater-only"
     for head, is_master in roles.items():
-        sensors[head].set_master(is_master)
+        if not is_master:
+            if modulation:
+                sensors[head].set_master(False)
+            else:
+                sensors[head].set_master(False, modulation=False)
     led, raw = {}, {}
     for head in roles:
         try:
@@ -424,8 +448,9 @@ def apply_sync_roles(ctx, sensors, spec, setup=None, master_head=None):
     def raw_words(codes):
         return (" ".join(repr(c) for c in codes) if codes
                 else "no |5 line read")
-    words = ", ".join(f"{short(h)} {'master' if m else 'slave'}"
-                      for h, m in roles.items())
+    words = ("none (cleared to standalone master)" if spec == "none"
+             else ", ".join(f"{short(h)} {'master' if m else 'slave'}"
+                            for h, m in roles.items()))
     if setup is not None:
         setup["sync_roles"] = {h: ("master" if m else "slave")
                                for h, m in roles.items()}
@@ -433,12 +458,19 @@ def apply_sync_roles(ctx, sensors, spec, setup=None, master_head=None):
         setup["sync_roles_led_raw"] = {
             h: [c.decode("ascii", "replace") for c in codes]
             for h, codes in raw.items()}
+    from bfield.devices.qzfm import SWAP_MODULATION_CMDS, modulation_cmd
+    if setup is not None:
+        setup["sync_modulation_swapped"] = SWAP_MODULATION_CMDS
     ctx.say("setup", "roles set (heater sync + modulation): "
             + ", ".join(f"{getattr(sensors[h], 'display', h)} = "
-                        + ("master (commands 78, 113)" if m
-                           else "slave (commands 73, 114)")
+                        + ("master" if m else "slave")
+                        + (f" (commands {78 if m else 73}, "
+                           f"{modulation_cmd(m)[1]})" if m or modulation
+                           else " (command 73 only)")
                         for h, m in roles.items())
-            + " (QuSpin support 2026-11) -- LED master flag now reads "
+            + (" (113/114 SWAPPED, test)" if SWAP_MODULATION_CMDS
+               else " (QuSpin support 2026-11)")
+            + " -- LED master flag now reads "
             + ", ".join(f"{short(h)} {flag(led[h])} (raw: "
                         f"{raw_words(raw[h])})" for h in led))
     return f", sync {words}"
@@ -787,14 +819,9 @@ def run_setup(ctx, lab, sensors, ss, session, checkpoint=None):
     return factors
 
 
-def zero_and_calibrate(ctx, sensors, ss, session):
-    """Re-zero + re-calibrate warm heads (the old --zero mode)."""
+def connect_locked(ctx, sensors):
+    """Connect warm heads and refuse any that is not locked."""
     two = len(sensors) > 1
-    lead_head = next(iter(sensors))
-    axes = ss.axes
-    setup = {"zero_residual_pT_per_s": None, "cal_factors": {},
-             "raw_calib_message": "", "warnings": [], "heads": {}}
-    session["setup"] = setup
     for head, sensor in sensors.items():
         sensor.connect()
         # one read is not enough to call a head unlocked (a re-zero right
@@ -812,6 +839,103 @@ def zero_and_calibrate(ctx, sensors, ss, session):
                   f"(laser lock {s['laser_lock']}, cell temperature "
                   f"lock {s['cellT_lock']}, still so after "
                   f"{LOCK_RECHECK_S:g} s)")
+
+
+SET_SYNC_WATCH_S = 30.0      # read the heads this long after the roles
+
+
+def set_sync(ctx, sensors, ss, session):
+    """Apply master-slave to heads that are already set up (each set up
+    alone with sync none first), then watch them for SET_SYNC_WATCH_S:
+    locks, compensation field and cell T error, before and after. No
+    zero: run the zero mode next if the roles moved the field.
+    User request 2026-11-27, to tell a bad head from a bad role."""
+    if len(sensors) < 2:
+        raise ConfigError("set sync needs two or more sensors (one drives "
+                          "the modulation, the others follow)")
+    spec = "heater-only" if ss.sync == "heater-only" else "master-slave"
+    setup = {"warnings": []}
+    session["setup"] = setup
+    connect_locked(ctx, sensors)
+
+    def snap():
+        out = {}
+        for head, sensor in sensors.items():
+            try:
+                s = sensor.status()
+            except SensorError as e:
+                out[head] = {"error": str(e)}
+                continue
+            out[head] = {k: (bool(s.get(k)) if k in ("laser_lock",
+                                                     "cellT_lock")
+                             else s.get(k))
+                         for k in ("laser_lock", "cellT_lock", "B0_pT",
+                                   "By_pT", "Bz_pT", "cellT_err")}
+        return out
+
+    def num(v, fmt):
+        try:
+            return format(float(v), fmt)
+        except (TypeError, ValueError):
+            return "?"
+
+    def words(s):
+        if "error" in s:
+            return f"no reply ({s['error']})"
+        locks = ("locked" if s["laser_lock"] and s["cellT_lock"] else
+                 f"laser lock {s['laser_lock']}, cell lock "
+                 f"{s['cellT_lock']}")
+        return (f"{locks}; B0 {num(s['B0_pT'], '.1f')} By "
+                f"{num(s['By_pT'], '.1f')} Bz {num(s['Bz_pT'], '.1f')} pT; "
+                f"cell T error {num(s['cellT_err'], 'g')}")
+
+    before = snap()
+    for head, s in before.items():
+        ctx.say("sync", f"{sensors[head].display} before: {words(s)}")
+    stage(ctx, sensors, "sync check", "running", "sending roles")
+    apply_sync_roles(ctx, sensors, spec, setup,
+                     master_head=ss.master_head)
+    ctx.sleep(SET_SYNC_WATCH_S)
+    after = snap()
+    setup["set_sync"] = {"watch_s": SET_SYNC_WATCH_S, "before": before,
+                         "after": after}
+    bad = []
+    for head, s in after.items():
+        b = before[head]
+        ctx.say("sync", f"{sensors[head].display} after "
+                        f"{SET_SYNC_WATCH_S:g} s: {words(s)}")
+        ok = "error" not in s and s["laser_lock"] and s["cellT_lock"]
+        moved = None
+        if ok and "error" not in b:
+            try:
+                moved = max(abs(float(s[k]) - float(b[k]))
+                            for k in ("B0_pT", "By_pT", "Bz_pT"))
+            except (TypeError, ValueError):
+                moved = None
+        if not ok:
+            bad.append(head)
+            stage(ctx, [head], "sync check", "failed", "lost lock")
+        else:
+            stage(ctx, [head], "sync check", "passed",
+                  f"compensation moved {moved:.0f} pT"
+                  if moved is not None else "locked")
+    if bad:
+        raise SensorAbort("after the roles, " + ", ".join(
+            sensors[h].display for h in bad) + " lost lock")
+    ctx.say("sync", "roles applied; heads still locked. Compare the "
+                    "compensation before/after above, then run zero")
+    return setup["set_sync"]
+
+
+def zero_and_calibrate(ctx, sensors, ss, session):
+    """Re-zero + re-calibrate warm heads (the old --zero mode)."""
+    two = len(sensors) > 1
+    lead_head = next(iter(sensors))
+    axes = ss.axes
+    setup = {"zero_residual_pT_per_s": None, "cal_factors": {},
+             "raw_calib_message": "", "warnings": [], "heads": {}}
+    session["setup"] = setup
+    connect_locked(ctx, sensors)
     # zeroing measures through the modulation, and roles may not survive
     # an earlier setup -- send them again
     apply_sync_roles(ctx, sensors, resolve_sync(ctx, ss, sensors), setup,

@@ -356,7 +356,10 @@ class QZFMForm(ProcedureForm):
 
     def build(self):
         self.mode = self.add("Mode", _combo(
-            ["record", "setup", "zero", "standby", "status"], "record"))
+            ["record", "setup", "zero", "set sync", "standby", "status"],
+            "record"),
+            "set sync: apply master-slave to sensors already set up one "
+            "by one (setup, sync none), watch them 30 s; zero afterwards")
         self.pick = self.add("Sensors", SensorPicker(self.config, (1, 2),
                                                      with_master=True))
         self.axes = self.add("Axes to record", _combo(list(AXES_CHOICES)),
@@ -377,9 +380,11 @@ class QZFMForm(ProcedureForm):
             "into settle_house.csv; the session ends if a laser goes off "
             "or a lock stays lost. 0 = no settle. Run 003 used 1800 s.")
         self.sync = self.add("Modulation sync", _combo(
-            ["default", "master-slave", "none", "independent"]),
+            ["default", "master-slave", "heater-only", "none"]),
             "default: master-slave with two or more sensors, none with "
-            "one")
+            "one. Every sensor is first cleared to master (78, 113). "
+            "master-slave: slaves get 73 + 114. heater-only: slaves get "
+            "73 only (as before 20 Nov). none: stop after the clear")
         self.standby_after = self.add(
             "Standby afterwards", _checked(True),
             "Record mode: put the sensors in standby (laser and heater "
@@ -432,6 +437,7 @@ class QZFMForm(ProcedureForm):
             if not standby_after:
                 return {"record": session.record, "setup": session.setup,
                         "zero": session.zero,
+                        "set sync": session.set_sync,
                         "standby": session.standby}[mode]()
             try:
                 return session.record()
