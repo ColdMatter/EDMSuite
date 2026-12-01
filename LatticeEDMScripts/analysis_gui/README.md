@@ -9,7 +9,7 @@ A window for the standard analyses of ScanMaster data, built on
 | Duration | v0Duration scans, 2-shot On/Off | `Duration_batch_SL.py` |
 | Setpoint scan | TCL setpoint (V) or WM lock (GHz from an offset) scans, 2-shot On/Off | `setpointScan_batch_SL.py` |
 | Slowing (4-shot) | setpoint scans with slowing On/Off and YAG On/Off shots | `setpointScanONOFF_4shot_batch_SL.py` |
-| TOF collector | nothing scanned, On/Off statistics (2- or 4-shot) | `TOFcollectorONOFF_SL.py` |
+| TOF collector | nothing scanned, On/Off statistics (2- or 4-shot) | `TOFcollectorONOFF_SL.py`, `TOFcollectorONOFF_4shot_batch_SL.py` |
 
 ## Starting it
 
@@ -71,5 +71,10 @@ The numbers are the same as the scripts' except here:
 * **TOF collector**: each TOF has the mean of its background window
   subtracted (the script uses one sample at the window start). Errors are
   std/√N, and the ratio SEM is std/√(points) (the script uses std/points).
+  The On-Off difference errors (TOF and gated) use the paired shots, and the
+  moving-average error bands are taken shot by shot, as
+  `TOFcollectorONOFF_4shot_batch_SL.py`. The *vs slowing time* page plots the
+  gated On-Off difference and the On/Off ratio of the overlay files against the
+  slowing time saved in each file (`pg:v0Duration`).
 * **Slowing (4-shot)**: the same as the script. Every group in the table is
   shown on the Compare and TOFs-in-range pages.

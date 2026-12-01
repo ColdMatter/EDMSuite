@@ -17,11 +17,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 from ybf import zeeman  # noqa: E402
 
-B = np.linspace(0, 100, 401)
+B = np.linspace(0, 20, 401)
 X = zeeman.X_zeeman_levels(B)
 A = {p: zeeman.A12_zeeman_levels(B, p) for p in ("e", "f")}
 
-with open(HERE / "zeeman_levels.csv", "w", newline="") as f:
+with open(HERE / "zeeman_levels_zoom.csv", "w", newline="") as f:
     w = csv.writer(f)
     w.writerow(["state", "level", "mF", "B_G", "E_MHz"])
     for name, curves in (("X_v0_N1", X), ("A_J1/2_e", A["e"]), ("A_J1/2_f", A["f"])):
@@ -36,8 +36,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 ink, ink2, grid, surf = "#0b0b0b", "#52514e", "#e4e3df", "#fcfcfb"
 pal = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]          # categorical slots 1-4, fixed order
 fig, axs = plt.subplots(1, 2, figsize=(12, 6), gridspec_kw=dict(width_ratios=[1.3, 1]), facecolor=surf)
-panels = [(axs[0], X, ["F=1h", "F=2", "F=0", "F=1l"], "X²Σ⁺(v=0, N=1)", 100),
-          (axs[1], A["e"], ["F'=0", "F'=1"], "A²Π₁/₂(v′=0) J′=½ e(+)", 60)]
+panels = [(axs[0], X, ["F=1h", "F=2", "F=0", "F=1l"], "X²Σ⁺(v=0, N=1)", 20),
+          (axs[1], A["e"], ["F'=0", "F'=1"], "A²Π₁/₂(v′=0) J′=½ e(+)", 20)]
 for ax, curves, order, title, Bmax in panels:
     ax.set_facecolor(surf)
     col = {lab: pal[i] for i, lab in enumerate(order)}
@@ -61,5 +61,5 @@ axs[1].text(0.03, 0.03, "F′=1 top to bottom: m′ = −1, 0, +1\nwithin-J′ m
 fig.suptitle("174YbF Zeeman levels (ybf.zeeman): ybf X constants, Sauer 1999 A hyperfine, Ma 2009 fit B g-factors",
              color=ink, fontsize=12, x=0.01, ha="left")
 fig.tight_layout()
-fig.savefig(HERE / "ybf_zeeman_X_N1_A_J12.png", dpi=150, facecolor=surf)
-print("wrote", HERE / "zeeman_levels.csv", "and", HERE / "ybf_zeeman_X_N1_A_J12.png")
+fig.savefig(HERE / "ybf_zeeman_X_N1_A_J12_zoom.png", dpi=150, facecolor=surf)
+print("wrote", HERE / "zeeman_levels_zoom.csv", "and", HERE / "ybf_zeeman_X_N1_A_J12_zoom.png")

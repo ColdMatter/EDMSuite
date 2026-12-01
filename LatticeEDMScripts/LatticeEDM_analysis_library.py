@@ -439,7 +439,8 @@ def GetGatedAvgCounts(Scan, TOFData,Time,Start,Stop):
     Tconv = Settings["Tconv"]
     
     MeanCounts = np.mean(RawCounts,axis=1) * Tconv # convert to ms.V
-    StderrCounts = np.std(RawCounts,axis=1)/np.sqrt(RawCounts.shape[1])
+    StderrCounts = np.std(RawCounts,axis=1)/np.sqrt(RawCounts.shape[1]) \
+        * Tconv # convert to ms.V, same as MeanCounts
     TimeWindow = Time[IndiArray[-1]]-Time[IndiArray[0]]
     return MeanCounts, StderrCounts, TimeWindow
 
@@ -456,9 +457,23 @@ def GetGatedAvgCounts4Shot(Scan, TOFData,Time,Start,Stop):
 
     return averages
 
+def GatedAvgCountsBkgSub(Scan,TOFData,Time,SigStart,SigStop,BkgStart,BkgStop):
+    "Background-subtracted gated counts (ms.V) at each scan point and their "
+    "standard errors. The background is subtracted shot by shot, then the "
+    "shots are averaged, so the error includes the background noise and its "
+    "correlation with the signal gate. The means are the same as "
+    "GatedAvgCountsOnOff. TOFData is [scan point, time sample, shot]."
+    # 2026-11-11: added so the error bars below are the spread of the
+    # background-subtracted shots, not the signal gate's error alone.
+    Tconv = GetScanSettings(Scan)["Tconv"]
+    Gated = GatedShots(TOFData, Time, SigStart, SigStop, BkgStart, BkgStop, Tconv)
+    return MeanAndSEM(Gated, axis=1)
+
 def GatedAvgCountsOnOff(Scan,TOFDataOn,TOFDataOff,TimeOn,TimeOff,\
-                SigStart,SigStop,BkgStart,BkgStop):
+                SigStart,SigStop,BkgStart,BkgStop,return_err=False):
     "Get gated counts against scanned parameter, with background subtraction"
+    "return_err=True also returns the standard errors, background subtracted "
+    "shot by shot (see GatedAvgCountsBkgSub): On, Off, OnErr, OffErr."
     OnMeanCounts, OnStderrCounts, OnTimeWindow = GetGatedAvgCounts(Scan,\
                                         TOFDataOn,TimeOn,SigStart,SigStop)
     OnBkgMeanCounts, OnBkgStderrCounts, OnBkgTimeWindow = GetGatedAvgCounts(Scan,\
@@ -470,8 +485,97 @@ def GatedAvgCountsOnOff(Scan,TOFDataOn,TOFDataOff,TimeOn,TimeOff,\
     OffBkgMeanCounts, OffBkgStderrCounts, OffBkgTimeWindow = GetGatedAvgCounts(Scan,\
                                         TOFDataOff,TimeOff,BkgStart,BkgStop)
     OffBkgSub = OffMeanCounts - OffBkgMeanCounts * OffTimeWindow/OffBkgTimeWindow
-    
+
+    # 2026-11-11: optional errors. Off by default so existing scripts still
+    # get two values back.
+    if return_err:
+        _, OnErr = GatedAvgCountsBkgSub(Scan,TOFDataOn,TimeOn,\
+                                        SigStart,SigStop,BkgStart,BkgStop)
+        _, OffErr = GatedAvgCountsBkgSub(Scan,TOFDataOff,TimeOff,\
+                                         SigStart,SigStop,BkgStart,BkgStop)
+        return OnBkgSub, OffBkgSub, OnErr, OffErr
+
     return OnBkgSub, OffBkgSub
+
+def GatedAvgCountsOnOff4Shot(Scan,TOFDataOn,TOFDataOff,TimeOn,TimeOff,\
+                SigStart,SigStop):
+    "Get gated counts against scanned parameter, for 4-shot patterns. "
+    "TOFDataOn and TOFDataOff must already be background subtracted through "
+    "YAG On-Off, e.g. DataOn[0]-DataOn[1] from GetTOFsSPP, so no background "
+    "gate is used. Arrays are [scan point, time sample, shot]. "
+    "Returns the means and their standard errors, all in ms.V."
+    OnMeanCounts, OnStderrCounts, OnTimeWindow = GetGatedAvgCounts(Scan,\
+                                        TOFDataOn,TimeOn,SigStart,SigStop)
+
+    OffMeanCounts, OffStderrCounts, OffTimeWindow = GetGatedAvgCounts(Scan,\
+                                        TOFDataOff,TimeOff,SigStart,SigStop)
+
+    return OnMeanCounts, OffMeanCounts, OnStderrCounts, OffStderrCounts
+
+# 2026-11-17: variable gates for V0 duration scans, where the end of the
+# slowing pulse moves with the scan point
+V0_DURATION_PARAMS = ("v0Duration", "DurationV0")
+
+def VariableGateWindows(Settings, ScanParams, GateDelay, GateDuration):
+    """Signal gate (ms) of each point of a V0 duration scan, starting GateDelay
+    (ms) after that point's slowing pulse ends and lasting GateDuration (ms):
+    SigStart = v0Start + v0Duration + GateDelay. Settings from GetScanSettings,
+    ScanParams (the scanned v0Duration, us) from GetScanParameterArray.
+    Returns (SigStarts, SigEnds) arrays."""
+    pgParam = Settings["pg param"]
+    if pgParam is None:
+        print("VariableGateWindows: scanned parameter not saved in this scan - "
+              "assuming it is the V0 duration")
+    elif pgParam not in V0_DURATION_PARAMS:
+        raise ValueError("Variable gates need a V0 duration scan, but this scan "
+                         "scans %s" % pgParam)
+    if Settings["slowing start"] is None:
+        raise ValueError("No pg:v0Start saved in this scan - can't place the variable gates")
+    SigStarts = (Settings["slowing start"] + np.asarray(ScanParams, dtype=float))/1000 \
+        + GateDelay
+    return SigStarts, SigStarts + GateDuration
+
+def GatedOnOffPerPoint(Scan,TOFDataOn,TOFDataOff,TimeOn,TimeOff,\
+                       SigStarts,SigEnds,BkgStart=None,BkgEnd=None):
+    """Gated counts (ms.V) of the On and Off shots at each scan point, with a
+    signal gate of its own for each point (SigStarts[i], SigEnds[i], ms) - the
+    On and Off shots of a point share its gate. The background gate is the
+    same for every point (none if BkgStart is None). With the same gate at
+    every point the means are those of GatedAvgCountsOnOff.
+    TOFData is [scan point, time sample, shot].
+    Returns On, Off, OnErr, OffErr, Ratio, RatioErr; the ratio error is from
+    the paired On/Off shots (PairedRatioWithError)."""
+    Tconv = GetScanSettings(Scan)["Tconv"]
+    SigStarts = np.asarray(SigStarts, dtype=float)
+    SigEnds = np.asarray(SigEnds, dtype=float)
+    NrPoints = TOFDataOn.shape[0]
+    if len(SigStarts) != NrPoints or len(SigEnds) != NrPoints:
+        raise ValueError("%d scan points but %d/%d gates"
+                         % (NrPoints, len(SigStarts), len(SigEnds)))
+    TOFEnd = min(TimeOn[-1], TimeOff[-1])*1000
+    if np.max(SigEnds) > TOFEnd:
+        raise ValueError("Signal gate runs to %g ms, past the end of the TOF (%g ms)"
+                         % (np.max(SigEnds), TOFEnd))
+    if BkgStart is not None:
+        Overlap = (SigStarts < BkgEnd) & (SigEnds > BkgStart)
+        if np.any(Overlap):
+            raise ValueError("Signal gate overlaps the background gate (%g-%g ms) at "
+                             "scan point(s) %s" % (BkgStart, BkgEnd, np.where(Overlap)[0]))
+
+    Result = {k: np.empty(NrPoints) for k in ["on", "off", "on err", "off err",
+                                               "ratio", "ratio err", "diff",
+                                               "diff err"]}
+    for p in range(NrPoints):
+        On = GatedShots(TOFDataOn[p:p+1], TimeOn, SigStarts[p], SigEnds[p],
+                        BkgStart, BkgEnd, Tconv)[0]   # [shot]
+        Off = GatedShots(TOFDataOff[p:p+1], TimeOff, SigStarts[p], SigEnds[p],
+                         BkgStart, BkgEnd, Tconv)[0]
+        Result["on"][p], Result["on err"][p] = MeanAndSEM(On)
+        Result["off"][p], Result["off err"][p] = MeanAndSEM(Off)
+        Result["ratio"][p], Result["ratio err"][p] = PairedRatioWithError(On, Off)
+        Result["diff"][p], Result["diff err"][p] = PairedDiffWithError(On, Off)
+    return Result["on"], Result["off"], Result["on err"], Result["off err"], \
+        Result["ratio"], Result["ratio err"], Result["diff"], Result["diff err"]
 
 def PlotGatedAvgCounts(Scan,TOFData,Time,SigStart,SigStop,BkgStart,BkgStop,\
                        error=False, display=True, extraTitle="",WMlock=False):
@@ -503,7 +607,11 @@ def PlotGatedAvgCounts(Scan,TOFData,Time,SigStart,SigStop,BkgStart,BkgStop,\
     fig = plt.figure()
     plt.plot(ScannedParam, BkgSub, '.')
     if error==True:
-        plt.errorbar(ScannedParam, BkgSub, yerr = StderrCounts, fmt=" ")
+        # 2026-11-11: error of the background-subtracted shots, was the
+        # signal gate's error alone
+        _, BkgSubErr = GatedAvgCountsBkgSub(Scan,TOFData,Time,SigStart,SigStop,\
+                                            BkgStart,BkgStop)
+        plt.errorbar(ScannedParam, BkgSub, yerr = BkgSubErr, fmt=" ")
     plt.title(title)
     plt.xlabel(xlabel)
     plt.ylabel(ylabel)
@@ -537,7 +645,11 @@ def PlotGatedAvgCountsWM(Scan,TOFData,Time,SigStart,SigStop,BkgStart,BkgStop,\
     fig = plt.figure()
     plt.plot(f_relMHz, BkgSub, '.')
     if error==True:
-        plt.errorbar(f_relMHz, BkgSub, yerr = StderrCounts, fmt=" ")
+        # 2026-11-11: error of the background-subtracted shots, was the
+        # signal gate's error alone
+        _, BkgSubErr = GatedAvgCountsBkgSub(Scan,TOFData,Time,SigStart,SigStop,\
+                                            BkgStart,BkgStop)
+        plt.errorbar(f_relMHz, BkgSub, yerr = BkgSubErr, fmt=" ")
     plt.title(title)
     plt.xlabel(xlabel)
     plt.ylabel(ylabel)
@@ -592,8 +704,14 @@ def PlotGatedAvgCountsOnOff(Scan,TOFDataOn,TOFDataOff,TimeOn,TimeOff,\
     plt.plot(ScannedParam, OnBkgSub, '.', label="On")
     plt.plot(ScannedParam, OffBkgSub, '.', label="Off")
     if error==True:
-        plt.errorbar(ScannedParam, OnBkgSub, yerr = OnStderrCounts, fmt=" ")
-        plt.errorbar(ScannedParam, OffBkgSub, yerr = OffStderrCounts, fmt=" ")
+        # 2026-11-11: errors of the background-subtracted shots, were the
+        # signal gate's errors alone
+        _, OnBkgSubErr = GatedAvgCountsBkgSub(Scan,TOFDataOn,TimeOn,\
+                                    SigStart,SigStop,BkgStart,BkgStop)
+        _, OffBkgSubErr = GatedAvgCountsBkgSub(Scan,TOFDataOff,TimeOff,\
+                                    SigStart,SigStop,BkgStart,BkgStop)
+        plt.errorbar(ScannedParam, OnBkgSub, yerr = OnBkgSubErr, fmt=" ")
+        plt.errorbar(ScannedParam, OffBkgSub, yerr = OffBkgSubErr, fmt=" ")
     plt.title(title)
     plt.xlabel(xlabel)
     plt.ylabel(ylabel)
@@ -636,8 +754,14 @@ def PlotGatedAvgCountsOnOffWM(Scan,TOFDataOn,TOFDataOff,TimeOn,TimeOff,\
     plt.plot(f_relMHz, OnBkgSub, '.', label="On")
     plt.plot(f_relMHz, OffBkgSub, '.', label="Off")
     if error==True:
-        plt.errorbar(f_relMHz, OnBkgSub, yerr = OnStderrCounts, fmt=" ")
-        plt.errorbar(f_relMHz, OffBkgSub, yerr = OffStderrCounts, fmt=" ")
+        # 2026-11-11: errors of the background-subtracted shots, were the
+        # signal gate's errors alone
+        _, OnBkgSubErr = GatedAvgCountsBkgSub(Scan,TOFDataOn,TimeOn,\
+                                    SigStart,SigStop,BkgStart,BkgStop)
+        _, OffBkgSubErr = GatedAvgCountsBkgSub(Scan,TOFDataOff,TimeOff,\
+                                    SigStart,SigStop,BkgStart,BkgStop)
+        plt.errorbar(f_relMHz, OnBkgSub, yerr = OnBkgSubErr, fmt=" ")
+        plt.errorbar(f_relMHz, OffBkgSub, yerr = OffBkgSubErr, fmt=" ")
     plt.title(title)
     plt.xlabel(xlabel)
     plt.ylabel(ylabel)
@@ -808,9 +932,15 @@ def GetSignalwithBackgroundSubtractionSPP(Data,Time,StartSig,StopSig,StartBg,Sto
     [MeanBackground, StderrBackground, BgTimeWindow] = GetCountsSPP(Data,Time,StartBg,StopBg)
     [MeanSignalAndBg, StderrSignalAndBg, SignalTimeWindow] = GetCountsSPP(Data,Time,StartSig,StopSig)
     BackgroundScaled = MeanBackground*SignalTimeWindow/BgTimeWindow
-    ErrBackgroundScaled = StderrBackground*SignalTimeWindow/BgTimeWindow
     MeanSignal = MeanSignalAndBg - BackgroundScaled
-    StderrSignal = np.sqrt(StderrSignalAndBg**2 + ErrBackgroundScaled**2)
+    # 2026-11-11: error from the shot-by-shot background-subtracted signal.
+    # Was the signal and background errors in quadrature, which leaves out
+    # their correlation (shared baseline drift).
+    SigIndi = (Time*1000>StartSig) & (Time*1000 <StopSig)
+    BgIndi = (Time*1000>StartBg) & (Time*1000 <StopBg)
+    SignalShots = np.sum(Data[SigIndi,:,:,:], axis=0) \
+        - np.sum(Data[BgIndi,:,:,:], axis=0)*SignalTimeWindow/BgTimeWindow
+    StderrSignal = np.std(SignalShots,axis=1)/np.sqrt(SignalShots.shape[1])
     return [MeanSignal, StderrSignal, BackgroundScaled]
 
 def DownsampleTOF(Data, Time, NrSamples):
@@ -825,64 +955,108 @@ def DownsampleTOF(Data, Time, NrSamples):
 
 def DurationRunSingle(Scan, fileLabel, SigStart, SigEnd, BkgStart, BkgEnd, ToPrint=True,\
                 plotRaw=False, plotOnOff=False, plotDiff=False, plotFit=True,\
-                    Onlabel='Slowing On', Offlabel='Slowing Off'):
+                    Onlabel='Slowing On', Offlabel='Slowing Off',\
+                    GateDelay=None, GateDuration=None):
+    """GateDelay, GateDuration (ms): variable gates - the signal gate of each
+    point starts GateDelay after its slowing pulse ends and lasts GateDuration
+    (VariableGateWindows), for On and Off shots alike; SigStart and SigEnd
+    are then ignored. Leave both None for the fixed SigStart-SigEnd gate."""
+    # 2026-11-17: GateDelay/GateDuration added; without them nothing changes
     Settings = GetScanSettings(Scan)
     ScanParams = GetScanParameterArray(Scan)
     print(Settings)
-    
+
     TimeOnSPP, DataOnSPP, TimeOffSPP, DataOffSPP = GetTOFsSPP(Scan)
 
-    OnBkgSub, OffBkgSub = GatedAvgCountsOnOff(Scan,\
+    VariableGates = GateDelay is not None or GateDuration is not None
+    if VariableGates:
+        if GateDelay is None or GateDuration is None:
+            raise ValueError("Variable gates need both GateDelay and GateDuration")
+        SigStarts, SigEnds = VariableGateWindows(Settings, ScanParams,
+                                                 GateDelay, GateDuration)
+        print("Variable gates: %g-%g ms (first point) to %g-%g ms (last point)"
+              % (SigStarts[0], SigEnds[0], SigStarts[-1], SigEnds[-1]))
+        OnBkgSub, OffBkgSub, Onerr, Offerr, Ratio, Ratioerr, Diff, Differr = \
+            GatedOnOffPerPoint(Scan,\
                             DataOnSPP[0],DataOffSPP[0],TimeOnSPP,TimeOffSPP,\
-                    SigStart,SigEnd,BkgStart,BkgEnd)
+                            SigStarts,SigEnds,BkgStart,BkgEnd)
+        gateText = "variable gate, " + str(GateDelay) + "ms after slowing ends, " +\
+            str(GateDuration) + "ms long \n file " + fileLabel
+    else:
+        OnBkgSub, OffBkgSub = GatedAvgCountsOnOff(Scan,\
+                                DataOnSPP[0],DataOffSPP[0],TimeOnSPP,TimeOffSPP,\
+                        SigStart,SigEnd,BkgStart,BkgEnd)
+        Ratio = OnBkgSub/OffBkgSub
+        gateText = "from " + str(SigStart) + "ms to " + str(SigEnd) + "ms gate"
 
-    Ratio = OnBkgSub/OffBkgSub
+    
     
     if plotOnOff:
-        plt.plot(ScanParams, OnBkgSub, '.', label=Onlabel)
-        plt.plot(ScanParams, OffBkgSub, '.', label=Offlabel)
+        #plt.plot(ScanParams, OnBkgSub, '.', label=Onlabel)
+        plt.errorbar(ScanParams, OnBkgSub, Onerr, fmt = ".", capsize=5, label=Onlabel)
+        #plt.plot(ScanParams, OffBkgSub, '.', label=Offlabel)
+        plt.errorbar(ScanParams, OffBkgSub, Offerr, fmt = ".", capsize=5, label=Offlabel)
         plt.xlabel("V0 slowing duration (us)")
         plt.ylabel("Gated LIF (ms.V)")
         plt.title("Gated TOF over " +\
-           str(Settings["shotsPerPoint"]) + " shots per point \n from " +\
-           str(SigStart) + "ms to " + str(SigEnd) + "ms gate")
+           str(Settings["shotsPerPoint"]) + " shots per point \n " + gateText)
         #plt.xlim(0, 9800)
         #plt.ylim(0, 1.5)
         plt.legend(loc='upper right')
         plt.show()
-        
+
     if plotDiff:
-        plt.plot(ScanParams, OnBkgSub-OffBkgSub, '.')
+        #plt.plot(ScanParams, OnBkgSub-OffBkgSub, '.')
+        plt.errorbar(ScanParams, Diff, Differr, fmt = ".", capsize=5)
         plt.xlabel("V0 slowing duration (us)")
         plt.ylabel("Difference in LIF (ms.V)")
         plt.title("Gated TOF difference (On-Off) over " +\
-           str(Settings["shotsPerPoint"]) + " shots per point \n from " +\
-           str(SigStart) + "ms to " + str(SigEnd) + "ms gate")
+           str(Settings["shotsPerPoint"]) + " shots per point \n " + gateText)
         #plt.xlim(0, 9800)
         #plt.ylim(0, 1.5)
         plt.show()
-    
+
     if plotRaw:
-        plt.plot(ScanParams, Ratio, '.')
+        #plt.plot(ScanParams, Ratio, '.')
+        plt.errorbar(ScanParams, Ratio, Ratioerr, fmt = ".", capsize=5)
         plt.xlabel("V0 slowing duration (us)")
         plt.ylabel("ratio")
         plt.title("Gated TOF ratio (On/Off) over " +\
-           str(Settings["shotsPerPoint"]) + " shots per point \n from " +\
-           str(SigStart) + "ms to " + str(SigEnd) + "ms gate")
+           str(Settings["shotsPerPoint"]) + " shots per point \n " + gateText)
         #plt.xlim(0, 9800)
         plt.ylim(0, 1.5)
         plt.show()
-    
+
     title = "Gated TOF ratio (On/Off) over " +\
-       str(Settings["shotsPerPoint"]) + " shots per point \n from " +\
-       str(SigStart) + "ms to " + str(SigEnd) + "ms gate " + fileLabel
-       
-    fig, fit_results = tools.Fitexp_decay(0, ScanParams, Ratio,\
+       str(Settings["shotsPerPoint"]) + " shots per point \n " + gateText +\
+       " " + fileLabel
+
+    
+    if plotFit:
+        fig, fit_results = tools.Fitexp_decay(0, ScanParams, Ratio,\
                         p0=[1., Settings["end"]/3, 0.], xstep=Settings["end"]*1e-3, \
                 plot=plotFit, display=plotFit, Toprint=ToPrint,\
                 title=title, xlabel="V0 slowing duration (us)", ylabel="ratio")
-    
-    return fig, fit_results, ScanParams, Ratio
+
+    if plotOnOff:
+        if plotFit:
+            return fig, fit_results, ScanParams, Ratio, Ratioerr, OnBkgSub, \
+                Onerr, OffBkgSub, Offerr
+        else:
+            return ScanParams, Ratio, Ratioerr, OnBkgSub, \
+                Onerr, OffBkgSub, Offerr
+        
+    if plotDiff:
+        if plotFit:
+            return fig, fit_results, ScanParams, Ratio, Ratioerr, Diff, Differr
+        else:
+            return ScanParams, Ratio, Ratioerr, Diff, Differr
+
+    else:
+        if plotFit:
+            return fig, fit_results, ScanParams, Ratio, Ratioerr
+        else:
+            return ScanParams, Ratio, Ratioerr
 
 def Pump_inRunSingle(Scan, fileLabel, SigStart, SigEnd, BkgStart, BkgEnd, \
                      xlabel, ToPrint=True,\
@@ -1789,18 +1963,60 @@ def RatioWithError(Num, NumErr, Den, DenErr):
     Ratio = Num/Den
     return Ratio, np.abs(Ratio)*np.sqrt((NumErr/Num)**2 + (DenErr/Den)**2)
 
+def DiffWithError(Num, NumErr, Den, DenErr):
+    """Num/Den with the relative errors added in quadrature"""
+    Diff = Num-Den
+    return Diff, np.abs(Diff)*np.sqrt((NumErr/Num)**2 + (DenErr/Den)**2)
+
+def PairedRatioWithError(NumShots, DenShots, axis=0, ddof=0):
+    """mean(NumShots)/mean(DenShots) along axis, with its standard error from
+    the shots taken in pairs (shot i of each from the same cycle), so the
+    correlation between them is included:
+    err = std(Num_i - Ratio*Den_i)/sqrt(n)/|mean(Den)| (first order).
+    Falls back to RatioWithError (independent) if the shapes differ."""
+    NumShots = np.asarray(NumShots, dtype=float)
+    DenShots = np.asarray(DenShots, dtype=float)
+    Num, NumErr = MeanAndSEM(NumShots, axis=axis, ddof=ddof)
+    Den, DenErr = MeanAndSEM(DenShots, axis=axis, ddof=ddof)
+    if NumShots.shape != DenShots.shape:
+        return RatioWithError(Num, NumErr, Den, DenErr)
+    Ratio = Num/Den
+    _, ResidErr = MeanAndSEM(NumShots - np.expand_dims(Ratio, axis)*DenShots,
+                             axis=axis, ddof=ddof)
+    return Ratio, ResidErr/np.abs(Den)
+
+def PairedDiffWithError(NumShots, DenShots, axis=0, ddof=0):
+    """mean(NumShots)-mean(DenShots) along axis, with its standard error from
+    the shots taken in pairs (shot i of each from the same cycle), so the
+    correlation between them is included:
+    err = std(Num_i - Ratio*Den_i)/sqrt(n)/|mean(Den)| (first order).
+    Falls back to RatioWithError (independent) if the shapes differ."""
+    NumShots = np.asarray(NumShots, dtype=float)
+    DenShots = np.asarray(DenShots, dtype=float)
+    Num, NumErr = MeanAndSEM(NumShots, axis=axis, ddof=ddof)
+    Den, DenErr = MeanAndSEM(DenShots, axis=axis, ddof=ddof)
+    if NumShots.shape != DenShots.shape:
+        return DiffWithError(Num, NumErr, Den, DenErr)
+    Diff = Num-Den
+    _, ResidErr = MeanAndSEM(NumShots - np.expand_dims(Diff, axis)*DenShots,
+                             axis=axis, ddof=ddof)
+    return Diff, ResidErr/np.abs(Den)
+
 def GatedOnOff(Arrays, SigStart, SigEnd, BkgStart, BkgEnd, detector=0):
     """Background-subtracted gated TOFs (ms.V) of the On and Off shots at each
     scan point, averaged over the shots of the point, with their standard
     errors. The means are the same as GatedAvgCountsOnOff."""
     Tconv = ScanTconv(Arrays)
     Result = {}
+    Shots = {}
     for shot in ["on", "off"]:
         Gated = GatedShots(DetectorTOFs(Arrays, shot, detector), Arrays["time " + shot],
                            SigStart, SigEnd, BkgStart, BkgEnd, Tconv)
+        Shots[shot] = Gated
         Result[shot], Result[shot + " err"] = MeanAndSEM(Gated, axis=1)
-    Result["ratio"], Result["ratio err"] = RatioWithError(Result["on"], Result["on err"],
-                                                          Result["off"], Result["off err"])
+    # 2026-11-11: ratio error from the paired On/Off shots (same cycle), was
+    # the On and Off errors in quadrature as if independent
+    Result["ratio"], Result["ratio err"] = PairedRatioWithError(Shots["on"], Shots["off"], axis=1)
     return Result
 
 def FitModel(Model, x, y, p0, Variables, sigma=None, absolute_sigma=False):
@@ -1995,6 +2211,31 @@ def FourShotGated(Arrays, SigStart, SigEnd, YAGOnDetector=0, YAGOffDetector=1):
         Gated = GatedShots(TOFs, Arrays["time " + shot], SigStart, SigEnd)
         Result[shot], Result[shot + " err"] = MeanAndSEM(Gated, axis=1)
     return Result
+
+def GatedOnOffDifference(Arrays, SigStart, SigEnd, BkgStart=None, BkgEnd=None, detector=0,
+                         FourShot=False, YAGOnDetector=0, YAGOffDetector=1):
+    """Gated On-Off difference (ms.V) over all the shots of a scan, with its
+    standard error (ddof=1), as the Gated TOF cell of
+    TOFcollectorONOFF_4shot_batch_SL.py: the On-Off difference of each cycle is
+    gated, then averaged over every shot, so the error keeps the On/Off pairing.
+    FourShot: the YAG Off detector is subtracted from the YAG On one (no
+    background gate); otherwise detector with the background gate.
+    Returns (mean, sem, number of shots)."""
+    Tconv = ScanTconv(Arrays)
+    Gated = {}
+    for shot in ["on", "off"]:
+        if FourShot:
+            TOFs = DetectorTOFs(Arrays, shot, YAGOnDetector) - DetectorTOFs(Arrays, shot, YAGOffDetector)
+            Gated[shot] = GatedShots(TOFs, Arrays["time " + shot], SigStart, SigEnd, Tconv=Tconv)
+        else:
+            Gated[shot] = GatedShots(DetectorTOFs(Arrays, shot, detector), Arrays["time " + shot],
+                                     SigStart, SigEnd, BkgStart, BkgEnd, Tconv)
+    if Gated["on"].shape != Gated["off"].shape:
+        raise ValueError("On and Off shots don't pair up (%s vs %s)"
+                         % (Gated["on"].shape, Gated["off"].shape))
+    Diff = (Gated["on"] - Gated["off"]).ravel()
+    Mean, SEM = MeanAndSEM(Diff, ddof=1)
+    return Mean, SEM, len(Diff)
 
 def FourShotPointTOFs(Arrays, shot, YAGOnDetector=0, YAGOffDetector=1):
     """YAG On - YAG Off TOFs of a 4-shot scan averaged over the shots of each

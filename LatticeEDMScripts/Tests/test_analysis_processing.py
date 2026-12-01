@@ -43,6 +43,204 @@ def test_gated_onoff_sem_is_spread_of_shots():
     assert np.all(G["on err"] > 0)
 
 
+def test_bkgsub_errors_are_spread_of_bkgsub_shots():
+    rng = np.random.default_rng(4)
+    A = onoff_scan(rng.uniform(1, 2, 6), rng.uniform(2, 3, 6), np.arange(6), shots=4, noise=0.05)
+    _, raw = scan_settings(6, 4)
+    t = time_axis()
+    Scan = FakeScan(raw)
+    on2, off2 = EDM.GatedAvgCountsOnOff(Scan, A["on"][0], A["off"][0], t, t, *GATES)
+    on, off, on_err, off_err = EDM.GatedAvgCountsOnOff(Scan, A["on"][0], A["off"][0], t, t, *GATES,
+                                                       return_err=True)
+    np.testing.assert_allclose(on, on2)
+    np.testing.assert_allclose(off, off2)
+    shots = EDM.GatedShots(A["on"][0], t, *GATES, Tconv=A["settings"]["Tconv"])
+    np.testing.assert_allclose(on_err, np.std(shots, axis=1)/np.sqrt(4))
+    G = EDM.GatedOnOff(A, *GATES)
+    np.testing.assert_allclose(on_err, G["on err"])
+    np.testing.assert_allclose(off_err, G["off err"])
+    mean, err = EDM.GatedAvgCountsBkgSub(Scan, A["on"][0], t, *GATES)
+    np.testing.assert_allclose(mean, on2, rtol=1e-10)
+    np.testing.assert_allclose(err, on_err)
+
+
+def test_paired_ratio_error():
+    rng = np.random.default_rng(5)
+    off = rng.uniform(1, 2, (3, 50))
+    # On exactly twice Off shot by shot: the ratio has no spread at all
+    ratio, err = EDM.PairedRatioWithError(2*off, off, axis=1)
+    np.testing.assert_allclose(ratio, 2.)
+    np.testing.assert_allclose(err, 0., atol=1e-12)
+    # first-order error with the covariance term
+    on = 0.5*off + rng.normal(0, 0.1, off.shape)
+    ratio, err = EDM.PairedRatioWithError(on, off, axis=1)
+    n = off.shape[1]
+    mOn, mOff = on.mean(axis=1), off.mean(axis=1)
+    cov = np.mean((on - mOn[:, None])*(off - mOff[:, None]), axis=1)
+    var = (np.var(on, axis=1)/mOn**2 + np.var(off, axis=1)/mOff**2 - 2*cov/(mOn*mOff))/n
+    np.testing.assert_allclose(err, np.abs(ratio)*np.sqrt(var), rtol=1e-10)
+
+
+def test_four_shot_onoff_matches_FourShotGated():
+    # GatedAvgCountsOnOff4Shot is the 4-shot function to use from now on:
+    # same means and errors as the GUI's FourShotGated, in ms.V
+    rng = np.random.default_rng(6)
+    A = four_shot_scan(rng.uniform(1, 2, 5), rng.uniform(2, 3, 5), np.linspace(-1, 0, 5),
+                       shots=3, noise=0.05)
+    _, raw = scan_settings(5, 3)
+    t = time_axis()
+    on, off, on_err, off_err = EDM.GatedAvgCountsOnOff4Shot(
+        FakeScan(raw), A["on"][0] - A["on"][1], A["off"][0] - A["off"][1], t, t, 27, 37)
+    G = EDM.FourShotGated(A, 27, 37)
+    Tconv = A["settings"]["Tconv"]
+    for mine, ref in [(on, G["on"]), (off, G["off"]), (on_err, G["on err"]), (off_err, G["off err"])]:
+        np.testing.assert_allclose(mine, ref*Tconv, rtol=1e-10)
+
+
+def test_gated_onoff_difference_is_paired():
+    rng = np.random.default_rng(8)
+    # 2-shot with background gate: mean = mean On - mean Off, SEM from the paired shots
+    A = onoff_scan(rng.uniform(1, 2, 4), rng.uniform(2, 3, 4), np.arange(4), shots=5, noise=0.05)
+    mean, sem, n = EDM.GatedOnOffDifference(A, *GATES)
+    G = EDM.GatedOnOff(A, *GATES)
+    assert n == 20
+    assert mean == pytest.approx(np.mean(G["on"]) - np.mean(G["off"]), rel=1e-10)
+    Tconv = A["settings"]["Tconv"]
+    d = (EDM.GatedShots(A["on"][0], A["time on"], *GATES, Tconv=Tconv)
+         - EDM.GatedShots(A["off"][0], A["time off"], *GATES, Tconv=Tconv)).ravel()
+    assert sem == pytest.approx(np.std(d, ddof=1)/np.sqrt(20), rel=1e-10)
+    # 4-shot: YAG Off subtracted, no background gate; same as the script's
+    # GatedShots of (SlowOns - SlowOffs) and GatedAvgCountsOnOff4Shot's means
+    A = four_shot_scan(rng.uniform(1, 2, 4), rng.uniform(2, 3, 4), np.arange(4), shots=3, noise=0.05)
+    mean, sem, n = EDM.GatedOnOffDifference(A, 27, 37, FourShot=True)
+    t = A["time on"]
+    _, raw = scan_settings(4, 3)
+    on, off, _, _ = EDM.GatedAvgCountsOnOff4Shot(FakeScan(raw), A["on"][0] - A["on"][1],
+                                                 A["off"][0] - A["off"][1], t, t, 27, 37)
+    assert n == 12
+    assert mean == pytest.approx(np.mean(on) - np.mean(off), rel=1e-10)
+
+
+def test_signal_with_background_subtraction_spp_error():
+    rng = np.random.default_rng(7)
+    t = time_axis()
+    Data = rng.normal(0, 0.05, (len(t), 2, 6, 3)) + rng.normal(0, 1, (1, 2, 6, 3))  # shared baseline
+    mean, err, _ = EDM.GetSignalwithBackgroundSubtractionSPP(Data, t, *GATES)
+    sig = (t*1000 > GATES[0]) & (t*1000 < GATES[1])
+    bkg = (t*1000 > GATES[2]) & (t*1000 < GATES[3])
+    _, wsig = EDM.GateMask(t, *GATES[:2])
+    _, wbkg = EDM.GateMask(t, *GATES[2:])
+    shots = Data[sig].sum(axis=0) - Data[bkg].sum(axis=0)*wsig/wbkg
+    np.testing.assert_allclose(mean, shots.mean(axis=1), rtol=1e-10)
+    np.testing.assert_allclose(err, shots.std(axis=1)/np.sqrt(6))
+
+
+# ------------------------------------------- variable gates (duration scans)
+
+DURATIONS = np.array([0., 1000., 2000., 3000., 4000.])     # us, scanned v0Duration
+DURATION_EXTRA = {"pg:v0Start": 10000, "out:parameter": "v0Duration",
+                  "out:pluginName": "ScanMaster.Acquire.Plugins.PGOutputPlugin"}
+BKG = (60., 70.)
+
+
+def _duration_scan(noise=0.02, shots=4):
+    off_amps = np.full(len(DURATIONS), 2.)
+    on_amps = off_amps*(0.3 + 0.7*np.exp(-DURATIONS/1500))
+    A = onoff_scan(on_amps, off_amps, DURATIONS, shots=shots, noise=noise, seed=7,
+                   extra=DURATION_EXTRA)
+    _, raw = scan_settings(len(DURATIONS), shots, DURATION_EXTRA)
+    return A, FakeScan(raw), on_amps/off_amps
+
+
+def test_variable_gate_windows():
+    A, _, _ = _duration_scan()
+    starts, ends = EDM.VariableGateWindows(A["settings"], DURATIONS, 1., 10.)
+    np.testing.assert_allclose(starts, [11., 12., 13., 14., 15.])
+    np.testing.assert_allclose(ends, starts + 10.)
+
+
+def test_variable_gate_windows_need_v0_duration_scan():
+    settings, _ = scan_settings(5, 1, dict(DURATION_EXTRA, **{"out:parameter": "v3Duration"}))
+    with pytest.raises(ValueError, match="V0 duration"):
+        EDM.VariableGateWindows(settings, DURATIONS, 1., 10.)
+    settings, _ = scan_settings(5, 1, {"out:parameter": "v0Duration"})   # no pg:v0Start
+    with pytest.raises(ValueError, match="v0Start"):
+        EDM.VariableGateWindows(settings, DURATIONS, 1., 10.)
+
+
+def test_per_point_gates_match_GatedAvgCountsOnOff_point_by_point():
+    A, Scan, _ = _duration_scan()
+    t = time_axis()
+    starts, ends = EDM.VariableGateWindows(A["settings"], DURATIONS, 1., 10.)
+    on, off, on_err, off_err, ratio, ratio_err = EDM.GatedOnOffPerPoint(
+        Scan, A["on"][0], A["off"][0], t, t, starts, ends, *BKG)
+    Tconv = A["settings"]["Tconv"]
+    for p in range(len(DURATIONS)):
+        sl = slice(p, p + 1)
+        on_ref, off_ref, on_err_ref, off_err_ref = EDM.GatedAvgCountsOnOff(
+            Scan, A["on"][0][sl], A["off"][0][sl], t, t, starts[p], ends[p], *BKG,
+            return_err=True)
+        np.testing.assert_allclose(on[p], on_ref[0], rtol=1e-10)
+        np.testing.assert_allclose(off[p], off_ref[0], rtol=1e-10)
+        np.testing.assert_allclose(on_err[p], on_err_ref[0], rtol=1e-10)
+        np.testing.assert_allclose(off_err[p], off_err_ref[0], rtol=1e-10)
+        shots_on = EDM.GatedShots(A["on"][0][sl], t, starts[p], ends[p], *BKG, Tconv=Tconv)[0]
+        shots_off = EDM.GatedShots(A["off"][0][sl], t, starts[p], ends[p], *BKG, Tconv=Tconv)[0]
+        r, r_err = EDM.PairedRatioWithError(shots_on, shots_off)
+        np.testing.assert_allclose([ratio[p], ratio_err[p]], [r, r_err], rtol=1e-10)
+    np.testing.assert_allclose(ratio, on/off, rtol=1e-10)
+
+
+def test_per_point_constant_gate_is_GatedAvgCountsOnOff():
+    A, Scan, _ = _duration_scan()
+    t = time_axis()
+    n = len(DURATIONS)
+    on, off, *_ = EDM.GatedOnOffPerPoint(Scan, A["on"][0], A["off"][0], t, t,
+                                         np.full(n, 22.), np.full(n, 30.), *BKG)
+    on_ref, off_ref = EDM.GatedAvgCountsOnOff(Scan, A["on"][0], A["off"][0], t, t, 22., 30., *BKG)
+    np.testing.assert_allclose(on, on_ref, rtol=1e-10)
+    np.testing.assert_allclose(off, off_ref, rtol=1e-10)
+
+
+def test_per_point_gates_checked():
+    A, Scan, _ = _duration_scan()
+    t = time_axis()
+    n = len(DURATIONS)
+    starts = np.linspace(20., 55., n)
+    with pytest.raises(ValueError, match="overlaps the background"):
+        EDM.GatedOnOffPerPoint(Scan, A["on"][0], A["off"][0], t, t, starts, starts + 10., *BKG)
+    with pytest.raises(ValueError, match="past the end of the TOF"):
+        EDM.GatedOnOffPerPoint(Scan, A["on"][0], A["off"][0], t, t, starts + 30., starts + 40.)
+    with pytest.raises(ValueError, match="gates"):
+        EDM.GatedOnOffPerPoint(Scan, A["on"][0], A["off"][0], t, t, starts[:-1], starts[:-1] + 5.)
+
+
+def test_duration_run_single_variable_gates(monkeypatch):
+    A, Scan, true_ratio = _duration_scan(noise=0.)
+    t = time_axis()
+    monkeypatch.setattr(EDM, "GetTOFsSPP", lambda S: (t, A["on"], t, A["off"]))
+    monkeypatch.setattr(EDM, "GetScanParameterArray", lambda S: DURATIONS)
+
+    # Without gate arguments: as before, the fixed gate
+    _, _, x, R = EDM.DurationRunSingle(Scan, "test", 22., 30., *BKG, ToPrint=False, plotFit=False)
+    on_ref, off_ref = EDM.GatedAvgCountsOnOff(Scan, A["on"][0], A["off"][0], t, t, 22., 30., *BKG)
+    np.testing.assert_allclose(R, on_ref/off_ref, rtol=1e-10)
+    np.testing.assert_allclose(x, DURATIONS)
+
+    # Variable gates: SigStart/SigEnd ignored, the per-point gates used
+    _, fit, _, Rv = EDM.DurationRunSingle(Scan, "test", 0., 1., *BKG, ToPrint=False, plotFit=False,
+                                          GateDelay=1., GateDuration=10.)
+    starts, ends = EDM.VariableGateWindows(A["settings"], DURATIONS, 1., 10.)
+    *_, ratio, _ = EDM.GatedOnOffPerPoint(Scan, A["on"][0], A["off"][0], t, t, starts, ends, *BKG)
+    np.testing.assert_allclose(Rv, ratio, rtol=1e-10)
+    np.testing.assert_allclose(Rv, true_ratio, rtol=1e-8)   # same pulse shape On and Off
+    np.testing.assert_allclose(fit["best fit"][1], 1500., rtol=1e-4)
+
+    with pytest.raises(ValueError, match="both"):
+        EDM.DurationRunSingle(Scan, "test", 22., 30., *BKG, ToPrint=False, plotFit=False,
+                              GateDelay=1.)
+
+
 def test_gate_outside_tof_raises():
     A = onoff_scan([1.], [1.], [0.])
     with pytest.raises(ValueError, match="No TOF samples"):

@@ -144,6 +144,23 @@ def test_tof_collector_tab(make_tab):
     assert r["scans"]["011_0"]["ratio mean"] == pytest.approx(0.5, rel=0.02)
     assert r["scans"]["012_0"]["four shot"]
     assert r["scans"]["012_0"]["ratio mean"] == pytest.approx(0.5, rel=0.02)
+    assert r["scans"]["012_0"]["gated diff"] < 0   # On pulse half the Off pulse
+    assert r["scans"]["011_0"]["slowing time"] is None   # no slowing time saved: plotted by scan
+
+
+def test_tof_collector_vs_slowing_time(make_tab):
+    from analysis_gui.modes.tofcollector import TOFCollectorTab
+    scans = {}
+    for i, (fid, slow_us) in enumerate([("008", 8000), ("009", 3000), ("010", 12000)]):
+        scans[fid + "_0"] = four_shot_scan(np.full(6, 1. + 0.2*i), np.full(6, 1.), np.arange(6), shots=3,
+                                           noise=0.02, seed=i, extra={"pg:v0Duration": slow_us})
+    tab = make_tab(TOFCollectorTab)
+    r = run_and_draw(tab, scans, {"SigStart": 20, "SigEnd": 30, "MA": 5})
+    assert [r["scans"][l]["slowing time"] for l in scans] == [8., 3., 12.]
+    diffs = [r["scans"][l]["gated diff"] for l in scans]
+    assert diffs[0] < diffs[1] < diffs[2]   # bigger On pulse, bigger difference
+    assert all(r["scans"][l]["gated diff sem"] > 0 for l in scans)
+    assert tab.tables["scans"].rows[0]["slowing time (ms)"] == 8.
 
 
 def test_settings_errors_are_reported(make_tab):

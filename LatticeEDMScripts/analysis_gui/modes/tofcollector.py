@@ -1,5 +1,5 @@
 """TOF collector: nothing scanned, On/Off shots accumulated for statistics,
-as TOFcollectorONOFF_SL.py (and TOFcollectorONOFF_4shot_SL.py for 4-shot
+as TOFcollectorONOFF_SL.py (and TOFcollectorONOFF_4shot_batch_SL.py for 4-shot
 patterns, where the YAG Off shot is the background)."""
 
 import numpy as np
@@ -16,7 +16,8 @@ class TOFCollectorTab(ModeTab):
     KEY = "tofcollector"
     KEYWORD = "TOF"
     DESCRIPTION = ("TOF collector files: averaged background-subtracted On and Off TOFs, their "
-                   "difference and the gated On/Off ratio, as TOFcollectorONOFF_SL.py.")
+                   "difference, the gated On-Off difference and On/Off ratio against slowing time, "
+                   "as TOFcollectorONOFF_SL.py and TOFcollectorONOFF_4shot_batch_SL.py.")
     SETTINGS = [
         ("--", "Gates (ms)"),
         ("SigStart", "Signal start", "float", 22),
@@ -43,6 +44,7 @@ class TOFCollectorTab(ModeTab):
         self.add_page("Overlay difference", self.render_overlay_diff)
         page = self.add_page("Gated per point", self.render_gated)
         page.add_combo("scan", "Scan")
+        self.add_page("vs slowing time", self.render_vs_slowing)
         page = self.add_page("Chunks", self.render_chunks)
         page.add_combo("scan", "Scan")
         self.add_table("scans", "Gated ratios")
@@ -87,7 +89,12 @@ class TOFCollectorTab(ModeTab):
                 r[shot], r[shot + " err"] = EDM.MeanAndSEM(traces, axis=0, ddof=1)
                 r["time " + shot] = arrays["time " + shot]*1000
             r["diff"] = r["on"] - r["off"]
-            r["diff err"] = np.sqrt(r["on err"]**2 + r["off err"]**2)
+            # 2026-11-11: SEM of the paired On-Off differences (shot i of each
+            # from the same cycle), was the On and Off SEMs in quadrature
+            if r["on traces"].shape == r["off traces"].shape:
+                _, r["diff err"] = EDM.MeanAndSEM(r["on traces"] - r["off traces"], axis=0, ddof=1)
+            else:
+                r["diff err"] = np.sqrt(r["on err"]**2 + r["off err"]**2)
             if four:
                 g = EDM.FourShotGated(arrays, s["SigStart"], s["SigEnd"])
                 tconv = EDM.ScanTconv(arrays)
@@ -100,9 +107,16 @@ class TOFCollectorTab(ModeTab):
             r["ratio mean"], r["ratio sem"] = EDM.MeanAndSEM(ratio)
             r["on mean"], r["on sem"] = EDM.MeanAndSEM(g["on"])
             r["off mean"], r["off sem"] = EDM.MeanAndSEM(g["off"])
+            # Gated On-Off difference of each cycle, averaged over all shots
+            # (TOFcollectorONOFF_4shot_batch_SL.py)
+            r["gated diff"], r["gated diff sem"], _ = EDM.GatedOnOffDifference(
+                arrays, s["SigStart"], s["SigEnd"], bkg[0], bkg[1], s["detector"], FourShot=four)
+            slow = arrays["settings"].get("slowing time")
+            r["slowing time"] = None if slow is None else slow/1000   # us -> ms
             results[label] = r
-            print("%s: %d shots, gated On/Off ratio = %.4g +- %.2g" % (
-                label, len(r["on traces"]), r["ratio mean"], r["ratio sem"]))
+            print("%s: %d shots, gated On/Off ratio = %.4g +- %.2g, gated On-Off = %.4g +- %.2g ms.V" % (
+                label, len(r["on traces"]), r["ratio mean"], r["ratio sem"],
+                r["gated diff"], r["gated diff sem"]))
         if not results:
             raise ValueError("None of the loaded scans have On and Off shots")
         return {"scans": results}
@@ -110,15 +124,40 @@ class TOFCollectorTab(ModeTab):
     def fill_tables(self):
         rows = []
         for label, r in self.results["scans"].items():
-            rows.append({"scan": label, "shots": len(r["on traces"]), "4-shot": r["four shot"],
+            rows.append({"scan": label, "slowing time (ms)": r["slowing time"],
+                         "shots": len(r["on traces"]), "4-shot": r["four shot"],
                          "gated On (ms.V)": r["on mean"], "On SEM": r["on sem"],
                          "gated Off (ms.V)": r["off mean"], "Off SEM": r["off sem"],
+                         "gated On-Off (ms.V)": r["gated diff"], "On-Off SEM": r["gated diff sem"],
                          "On/Off ratio": r["ratio mean"], "ratio SEM": r["ratio sem"]})
         self.tables["scans"].set_rows(rows)
 
     def overlay_labels(self):
         ids = set(data.parse_ids(self.last_settings["Overlay"]))
         return [l for l in self.results["scans"] if not ids or data.label_id(l) in ids]
+
+    @staticmethod
+    def _name(label, r):
+        """Scan label with its slowing time, for legends"""
+        if r["slowing time"] is None:
+            return label
+        return "%s, %g ms" % (label, r["slowing time"])
+
+    @staticmethod
+    def _diff_moving_average(r, MA):
+        """Moving average of the On-Off difference: time (ms), mean and SEM.
+        Each shot's difference is averaged first, then the SEM is taken over
+        shots, so it includes the correlation between neighbouring samples
+        (TOFcollectorONOFF_4shot_batch_SL.py). SEM is None if On and Off
+        shots don't pair up."""
+        t = r["time on"]
+        m = max(1, min(MA, len(t)))
+        if r["on traces"].shape == r["off traces"].shape:
+            shots = tools.MovingAverageRows(m, r["on traces"] - r["off traces"])
+            mean, sem = EDM.MeanAndSEM(shots, axis=0, ddof=1)
+        else:
+            mean, sem = tools.MovingAverage(m, r["diff"]), None
+        return tools.MovingAverage(m, t), mean, sem, m
 
     # ------------------------------------------------------------ plots
     def _scan(self, page, fig):
@@ -155,10 +194,11 @@ class TOFCollectorTab(ModeTab):
         t = r["time on"]
         ax.plot(t, r["diff"], color=color(0), label="On-Off")
         ax.fill_between(t, r["diff"] - r["diff err"], r["diff"] + r["diff err"], color=color(0), alpha=0.3)
-        MA = max(1, min(self.last_settings["MA"], len(t)))
+        tMA, dMA, dMAerr, MA = self._diff_moving_average(r, self.last_settings["MA"])
         if MA > 1:
-            ax.plot(tools.MovingAverage(MA, t), tools.MovingAverage(MA, r["diff"]), color=color(1),
-                    label="Moving average of %d" % MA)
+            ax.plot(tMA, dMA, color=color(1), label="Moving average of %d" % MA)
+            if dMAerr is not None:
+                ax.fill_between(tMA, dMA - dMAerr, dMA + dMAerr, color=color(1), alpha=0.3)
         self._gates(ax, r)
         ax.axhline(0, color="0.5", linewidth=0.8)
         ax.set_title("%s: averaged TOF difference (On-Off) over %d shots" % (page.value("scan"), len(r["on traces"])))
@@ -193,9 +233,10 @@ class TOFCollectorTab(ModeTab):
         ax = fig.add_subplot()
         for i, l in enumerate(labels):
             r = self.results["scans"][l]
-            m = min(MA, len(r["time on"]))
-            ax.plot(tools.MovingAverage(m, r["time on"]), tools.MovingAverage(m, r["diff"]), color=color(i),
-                    label=l + " On-Off")
+            tMA, dMA, dMAerr, _ = self._diff_moving_average(r, MA)
+            ax.plot(tMA, dMA, color=color(i), label=self._name(l, r))
+            if dMAerr is not None:
+                ax.fill_between(tMA, dMA - dMAerr, dMA + dMAerr, color=color(i), alpha=0.3)
         gate_lines(ax, self.last_settings)
         ax.axhline(0, color="0.5", linewidth=0.8)
         ax.set_title("Averaged TOF difference (On-Off), moving average of %d" % MA)
@@ -223,6 +264,34 @@ class TOFCollectorTab(ModeTab):
         ax2.set_xlabel("Scan point (in the order taken)")
         ax2.set_ylabel("On/Off ratio")
         ax2.legend()
+
+    def render_vs_slowing(self, page, fig):
+        """Gated On-Off difference and On/Off ratio of each scan against its
+        slowing time (or against the scan, if a slowing time isn't saved)"""
+        labels = self.overlay_labels()
+        if not labels:
+            show_message(fig, "No scans to plot")
+            return
+        rs = [self.results["scans"][l] for l in labels]
+        times = [r["slowing time"] for r in rs]
+        by_time = all(t is not None for t in times)
+        x = np.array(times, dtype=float) if by_time else np.arange(len(labels))
+        s = self.last_settings
+        ax1, ax2 = fig.subplots(2, 1, sharex=True)
+        ax1.errorbar(x, [r["gated diff"] for r in rs], yerr=[r["gated diff sem"] for r in rs],
+                     fmt="o", ms=4, capsize=4, color=color(0))
+        ax1.axhline(0, color="0.5", linewidth=0.8)
+        ax1.set_ylabel("Gated On-Off (ms.V)")
+        ax1.set_title("Gated On-Off difference and On/Off ratio, %g-%g ms gate" % (s["SigStart"], s["SigEnd"]))
+        ax2.errorbar(x, [r["ratio mean"] for r in rs], yerr=[r["ratio sem"] for r in rs],
+                     fmt="o", ms=4, capsize=4, color=color(1))
+        ax2.set_ylabel("On/Off ratio")
+        if by_time:
+            ax2.set_xlabel("Slowing time (ms)")
+        else:
+            ax2.set_xticks(x)
+            ax2.set_xticklabels(labels, rotation=45, ha="right")
+            ax2.set_xlabel("Scan (no slowing time saved)")
 
     def render_chunks(self, page, fig):
         r = self._scan(page, fig)
