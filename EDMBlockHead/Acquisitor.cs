@@ -69,6 +69,15 @@ namespace EDMBlockHead.Acquire
         DigitalSingleChannelWriter TaskCompleteWriter;
         [NonSerialized]
         Task counterTaskCCD; // CCD enable Task Counter
+
+        // CCD settings for the block being taken. Read from the CCDs at the start of the block
+        // (SnapshotCCDSettings) and written to a CCD config xml once the block completes (SaveCCDConfigXml).
+        // Uses the same CCDSettings class as ScanMaster's CCDModulatedAnalogShotGathererPlugin so the xml files match.
+        private ScanMaster.Acquire.Plugins.CCDModulatedAnalogShotGathererPlugin.CCDSettings blockCCDSettings;
+
+        // Optional wavemeter frequency / laser photodiode readings for every point (see WavemeterPDMonitor.cs).
+        // Only used by Acquire(), and only if the block config has wavemeterChannels and/or pdChannels. Null otherwise.
+        private WavemeterPDMonitor wavemeterPDMonitor;
     
         //NationalInstruments.DAQmx.Task counterTaskCCD;
 
@@ -162,6 +171,8 @@ namespace EDMBlockHead.Acquire
 			// map the analog inputs
 			MapAnalogInputs();
 
+            wavemeterPDMonitor = null;
+
             
 			Block b = new Block();
 			b.Config = config;
@@ -179,11 +190,25 @@ namespace EDMBlockHead.Acquire
                 // get things going, where the input task and counter task for CCD are configured
                 AcquisitionStarting();
 
+                // optional wavemeter / photodiode readings (null unless the block config asks for them)
+                wavemeterPDMonitor = WavemeterPDMonitor.FromConfig(config, hardwareController);
+                if (wavemeterPDMonitor != null) wavemeterPDMonitor.Connect();
+
                 // shirley adds on 14/07 to implement the handshake between CCD ready for next block and blockhead
+                Stopwatch ccdReadyTimer = Stopwatch.StartNew();
+                long nextCCDReadyReportMs = 5000;
                 while (!hardwareController.IsCCDReady())
                 {
                     Thread.Sleep(1);
+                    if (StopRequested()) throw new OperationCanceledException("Block stopped while waiting for the CCDs to be ready for the block.");
+                    if (ccdReadyTimer.ElapsedMilliseconds > nextCCDReadyReportMs)
+                    {
+                        Console.WriteLine($"[Wait] CCDs not ready for the block after {nextCCDReadyReportMs / 1000} s: CCDA ready = {hardwareController.ccdA.IsCCDReadyForNextBlock()}, CCDB ready = {hardwareController.ccdB.IsCCDReadyForNextBlock()}");
+                        nextCCDReadyReportMs += 5000;
+                    }
                 }
+                // record the CCD settings for this block (stored in the block config and in the CCD config xml)
+                SnapshotCCDSettings();
                 hardwareController.StartBurstAcquisition();
                 Console.WriteLine("CCD Burst Acquisition Start!");
 
@@ -197,6 +222,7 @@ namespace EDMBlockHead.Acquire
                     // take a point
                     Shot s;
                     EDMPoint p = null;
+                    System.Collections.Generic.Dictionary<string, double> wavemeterPDValues = null;
                     if (Environs.Debug)
                     {
                         // just stuff a made up shot in
@@ -205,6 +231,7 @@ namespace EDMBlockHead.Acquire
                         ((TOF)s.TOFs[0]).Calibration = ((ScannedAnalogInput)inputs.Channels[0]).Calibration;
                         p = new EDMPoint();
                         p.Shot = s;
+                        if (wavemeterPDMonitor != null) wavemeterPDValues = wavemeterPDMonitor.FakeValues();
                         //Thread.Sleep(20);
                     }
                     else
@@ -232,6 +259,8 @@ namespace EDMBlockHead.Acquire
                             CCDReadyStatusTask.Start();
                             bool isCCDAready = false;
                             bool isCCDBready = false;
+                            Stopwatch ttlTimer = Stopwatch.StartNew();
+                            long nextTTLReportMs = 5000;
                             while (!isCCDAready || !isCCDBready) //while(!isCCDAready)  
                             {
                                 bool[,] ttlState = CCDReadyStatusReader.ReadSingleSampleMultiLine();
@@ -239,6 +268,16 @@ namespace EDMBlockHead.Acquire
                                 isCCDBready = ttlState[1, 0];
                                 //if (!isCCDAready) Thread.Sleep(1); 
                                 if (!isCCDAready || !isCCDBready) Thread.Sleep(1);
+                                if (ttlTimer.ElapsedMilliseconds > nextTTLReportMs)
+                                {
+                                    Console.WriteLine($"[Wait] point {point}: CCD trigger-ready TTL not high after {nextTTLReportMs / 1000} s: CCDA = {isCCDAready}, CCDB = {isCCDBready}");
+                                    nextTTLReportMs += 5000;
+                                }
+                                if ((!isCCDAready || !isCCDBready) && StopRequested())
+                                {
+                                    CCDReadyStatusTask.Stop();
+                                    throw new OperationCanceledException($"Block stopped while waiting for the CCD trigger-ready TTL (point {point}).");
+                                }
                             }
                             Console.WriteLine($"CCD Ready Status CCDA={isCCDAready}, CCDB={isCCDBready}");
                             CCDReadyStatusTask.Stop();
@@ -272,6 +311,10 @@ namespace EDMBlockHead.Acquire
                             //We make sure to wait for the pmt to have finised reading, after the ccd check. see below double[,] analogData = analogReadTask.Result;
                             System.Threading.Tasks.Task<double[,]> analogReadTask = System.Threading.Tasks.Task.Run(() => inputReader.ReadMultiSample(inputs.GateLength));
 
+                            // optional wavemeter / photodiode reading, in parallel with the PMT gate so it adds no time when it is fast enough
+                            System.Threading.Tasks.Task<System.Collections.Generic.Dictionary<string, double>> wavemeterPDRead = null;
+                            if (wavemeterPDMonitor != null) wavemeterPDRead = wavemeterPDMonitor.StartRead();
+
 
                             // Read the CCD TTL status mid PMT gate. i.e . at 60 ms. Immediately update the CCDs via tcp blockhead->tcp->ccd.
                             //tcp can be slow. Fluctuates between 2 - 30 ms depending on traffic/processes. 
@@ -303,6 +346,7 @@ namespace EDMBlockHead.Acquire
                             // Wait for PMT read to finish (this remains blocking)
                             double[,] analogData = analogReadTask.Result; // this line blocks until the pmt read task is complete
                             Console.WriteLine("PMT data acquisition complete.");
+                            bool wavemeterPDDoneBeforePMT = wavemeterPDRead == null || wavemeterPDRead.IsCompleted;
                             ////////////////////////////////////////// 
                             
                             // get the raw data
@@ -412,6 +456,9 @@ namespace EDMBlockHead.Acquire
                                 p = new EDMPoint();
                                 p.Shot = s;
 
+                                // collect the wavemeter / photodiode reading for this shot (NaN if it failed or timed out)
+                                if (wavemeterPDMonitor != null) wavemeterPDValues = wavemeterPDMonitor.Collect(wavemeterPDRead, wavemeterPDDoneBeforePMT);
+
                                 timer2.Stop();
                                 Console.WriteLine($"Extracting the raw analog data and plotting them onto a TOF took {timer2.ElapsedMilliseconds} ms.");
 
@@ -436,6 +483,9 @@ namespace EDMBlockHead.Acquire
 
                     p.SinglePointData.Add("PhaseLockFrequency", phaseLock.OutputFrequency);
                     p.SinglePointData.Add("PhaseLockError", phaseLock.PhaseError);
+                    // wavemeter frequencies and photodiode voltages, if switched on in the block config
+                    if (wavemeterPDValues != null)
+                        foreach (System.Collections.Generic.KeyValuePair<string, double> kv in wavemeterPDValues) p.SinglePointData.Add(kv.Key, kv.Value);
                     // scan the analog inputs
                     double[] spd;
                     // fake some data if we're in debug mode
@@ -508,6 +558,10 @@ namespace EDMBlockHead.Acquire
 
                     if (CheckIfStopping())
                     {
+                        // Block stopped midway: abort the CCD burst, as ScanMaster does when a scan is aborted.
+                        // Without this the CCDs keep waiting for/retaking the current shot forever, never set
+                        // their "ready for next block" flag, and the next block hangs in SyncCCDBlockName / IsCCDReady.
+                        AbortCCDBurst();
                         // release hardware
                         AcquisitionStopping();
                         // signal anybody waiting on the lock that we're done
@@ -741,21 +795,41 @@ namespace EDMBlockHead.Acquire
             }
             catch (Exception e)
 			{
+                // was a stop requested? (e.g. "Stop pattern" was clicked, so the PMT read timed out waiting for a trigger)
+                bool stopRequested;
+                lock (this)
+                {
+                    stopRequested = (backendState == AcquisitorState.stopping);
+                    if (stopRequested) backendState = AcquisitorState.stopped;
+                }
 				// try and stop the experiment gracefully
 				try
 				{
 					AcquisitionStopping();
-                    // in case of exceptions, the CCD burst acquisition will be aborted
-                    //hardwareController.StopCCDBurst();
                 }
 				catch (Exception) {}				// about the best that can be done at this stage
+                // in case of exceptions, the CCD burst acquisition will be aborted.
+                // Done separately so it still happens if AcquisitionStopping() throws.
+                AbortCCDBurst();
 				Monitor.Pulse(MonitorLockObject);
 				Monitor.Exit(MonitorLockObject);
+                if (stopRequested)
+                {
+                    // the user stopped the block; don't kill BlockHead by rethrowing on the acquisition thread
+                    Console.WriteLine("Block stopped by user. Acquisition ended with: " + e.Message);
+                    return;
+                }
 				throw e;
 			}
 
 			AcquisitionStopping();
+
+			// record the wavemeter / photodiode summary in the block config (if switched on)
+			if (wavemeterPDMonitor != null) wavemeterPDMonitor.BlockFinished(config);
  
+			// the block completed, so save the CCD config xml next to the CCD data
+			SaveCCDConfigXml();
+
 			// hand the new block back to the controller
 			Controller.GetController().AcquisitionFinished(b);
 
@@ -1401,29 +1475,29 @@ namespace EDMBlockHead.Acquire
 			switchedChannels = new ArrayList();
             hardwareController = new UEDMHardwareControl.UEDMController();        //new hardware controller EDMHardwareControl.Controller();
 
-            //TTLSwitchedChannel bChan = new TTLSwitchedChannel();
-            //bChan.Channel = "bSwitch";
-            //bChan.Invert = false;
-            //bChan.Modulation = config.GetModulationByName("B");
-            //switchedChannels.Add(bChan);
+            TTLSwitchedChannel bChan = new TTLSwitchedChannel();
+            bChan.Channel = "bSwitch";
+            bChan.Invert = false;
+            bChan.Modulation = config.GetModulationByName("B");
+            switchedChannels.Add(bChan);
 
-            //TTLSwitchedChannel notBChan = new TTLSwitchedChannel();
-            //notBChan.Channel = "notB";
-            //notBChan.Invert = true;
-            //notBChan.Modulation = config.GetModulationByName("B");
-            //switchedChannels.Add(notBChan);
+            TTLSwitchedChannel notBChan = new TTLSwitchedChannel();
+            notBChan.Channel = "notB";
+            notBChan.Invert = true;
+            notBChan.Modulation = config.GetModulationByName("B");
+            switchedChannels.Add(notBChan);
 
-            //TTLSwitchedChannel dbChan = new TTLSwitchedChannel();
-            //dbChan.Channel = "dB";
-            //dbChan.Invert = false;
-            //dbChan.Modulation = config.GetModulationByName("DB");
-            //switchedChannels.Add(dbChan);
+            TTLSwitchedChannel dbChan = new TTLSwitchedChannel();
+            dbChan.Channel = "dB";
+            dbChan.Invert = false;
+            dbChan.Modulation = config.GetModulationByName("DB");
+            switchedChannels.Add(dbChan);
 
-            //TTLSwitchedChannel notDBChan = new TTLSwitchedChannel();
-            //notDBChan.Channel = "notDB";
-            //notDBChan.Invert = true;
-            //notDBChan.Modulation = config.GetModulationByName("DB");
-            //switchedChannels.Add(notDBChan);
+            TTLSwitchedChannel notDBChan = new TTLSwitchedChannel();
+            notDBChan.Channel = "notDB";
+            notDBChan.Invert = true;
+            notDBChan.Modulation = config.GetModulationByName("DB");
+            switchedChannels.Add(notDBChan);
 
             //TTLSwitchedChannel piChan = new TTLSwitchedChannel();
             //piChan.Channel = "piFlipEnable";
@@ -2250,6 +2324,109 @@ namespace EDMBlockHead.Acquire
 			config.Settings["greenSynthAmplitude"] = hwController.GreenSynthOnAmplitude;               //new hardware controller
 		}
 
+        // Reads the CCD settings for this block from the two CCDs (via the hardware controller) and
+        // copies them into the block config, so they are saved inside the block zip.
+        // Only called from Acquire(), i.e. block acquisition with CCDs. Never throws: if the CCDs can't
+        // be read, the block still runs and no CCD config xml is written.
+        private void SnapshotCCDSettings()
+        {
+            blockCCDSettings = null;
+            try
+            {
+                csAcq4.CCDController ccdA = hardwareController.ccdA;
+                csAcq4.CCDController ccdB = hardwareController.ccdB;
+                int nShots = (int)config.Settings["numberOfPoints"];
+
+                ScanMaster.Acquire.Plugins.CCDModulatedAnalogShotGathererPlugin.CCDSettings s =
+                    new ScanMaster.Acquire.Plugins.CCDModulatedAnalogShotGathererPlugin.CCDSettings();
+                s.TimeStamp = DateTime.Now;
+                s.GateStartTime = inputs.GateStartTime;
+                s.GateLength = inputs.GateLength;
+                // counterTaskCCD starts on analogTrigger0 with no initial delay, i.e. at the same time as the PMT gate
+                s.CCDEnableStartTime = inputs.GateStartTime;
+                s.CCDEnableLength = inputs.CCDEnableLength;
+                // BlockHead always runs the CCDs with StartBurstAcquisition, i.e. burst mode (1)
+                s.CCDTriggerMode = 1;
+                s.CCDNBurstFrames = (ccdA != null) ? ccdA.GetFrameCountforHardwareController() : -1;
+                s.CCDNShots = nShots;
+                // a block is numberOfPoints single shots (no on/off switching shots as in ScanMaster)
+                s.pointsPerScan = nShots;
+                s.shotsPerPoint = 1;
+                // exposure in seconds and gain, as reported by the cameras themselves
+                s.CCDAExposureTime = (ccdA != null) ? ccdA.GetExposureTime() : -1;
+                s.CCDBExposureTime = (ccdB != null) ? ccdB.GetExposureTime() : -1;
+                s.CCDAGain = (ccdA != null) ? (int)Math.Round(ccdA.GetGainValue()) : -1;
+                s.CCDBGain = (ccdB != null) ? (int)Math.Round(ccdB.GetGainValue()) : -1;
+                s.SampleRate = inputs.RawSampleRate;
+                blockCCDSettings = s;
+
+                // also keep them in the block config, which is saved inside the block zip
+                config.Settings["ccdEnableLength"] = s.CCDEnableLength;
+                config.Settings["ccdTriggerMode"] = s.CCDTriggerMode;
+                config.Settings["ccdNBurstFrames"] = s.CCDNBurstFrames;
+                config.Settings["ccdNShots"] = s.CCDNShots;
+                config.Settings["ccdAExposureTime"] = s.CCDAExposureTime;
+                config.Settings["ccdBExposureTime"] = s.CCDBExposureTime;
+                config.Settings["ccdAGain"] = s.CCDAGain;
+                config.Settings["ccdBGain"] = s.CCDBGain;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Could not read the CCD settings for this block: " + ex.Message);
+            }
+        }
+
+        // Writes <cluster>_<blockIndex:D5>_CCD_Config.xml into the same folder as this block's CCD files
+        // (<cluster>_<blockIndex:D5>_CCDA.tif / _CCDB.tif, named via SyncCCDBlockName), with the CCD PC's
+        // save folder remapped to this PC's CCDxmlDataPath, as ScanMaster does. Never throws.
+        private void SaveCCDConfigXml()
+        {
+            if (blockCCDSettings == null)
+            {
+                Console.WriteLine("No CCD settings recorded for this block. Skipping CCD config xml.");
+                return;
+            }
+            try
+            {
+                string cluster = config.Settings["cluster"].ToString();
+                int blockIndex = Convert.ToInt32(config.Settings["clusterIndex"]);
+
+                // CCD A's save folder on the CCD PC, remapped to the same folder as seen from this PC
+                string ccdSaveDirectory = hardwareController.ccdA.saveDirectory;
+                string logDirectory = RemapCCDPathToLocal(ccdSaveDirectory);
+                if (!Directory.Exists(logDirectory)) Directory.CreateDirectory(logDirectory);
+
+                string xmlFileName = String.Format("{0}_{1:D5}_CCD_Config.xml", cluster, blockIndex);
+                string fullPath = Path.Combine(logDirectory, xmlFileName);
+
+                System.Xml.Serialization.XmlSerializer writer = new System.Xml.Serialization.XmlSerializer(
+                    typeof(ScanMaster.Acquire.Plugins.CCDModulatedAnalogShotGathererPlugin.CCDSettings));
+                using (FileStream file = File.Create(fullPath))
+                {
+                    writer.Serialize(file, blockCCDSettings);
+                }
+                Console.WriteLine("CCD configuration file logged to: " + fullPath);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Could not save CCD config xml: " + ex.Message);
+            }
+        }
+
+        // Same as ScanMaster's RemapCCDPathtoScanMaster: keeps everything after \Data\ in the CCD PC's path
+        // and puts it under this PC's CCDxmlDataPath.
+        private string RemapCCDPathToLocal(string ccdFullPath)
+        {
+            const string dataAnchor = @"\Data\";
+            int anchorIndex = ccdFullPath.IndexOf(dataAnchor, StringComparison.OrdinalIgnoreCase);
+            if (anchorIndex < 0)
+                throw new InvalidOperationException("CCD path does not contain \\Data\\ anchor: " + ccdFullPath);
+
+            string relativePath = ccdFullPath.Substring(anchorIndex + dataAnchor.Length);
+            string dataRoot = Environs.FileSystem.Paths["CCDxmlDataPath"].ToString();
+            return Path.Combine(dataRoot, relativePath);
+        }
+
 		private void ThrowSwitches(int point)
 		{
 			// this works out how long to wait before the switch - it looks at
@@ -2306,12 +2483,26 @@ namespace EDMBlockHead.Acquire
 		}
 
 		// stop pattern output and release hardware
-		private void AcquisitionStopping()
-		{
-			foreach( SwitchedChannel s in switchedChannels) s.AcquisitionFinishing();
-			inputTask.Dispose();
-            counterTaskCCD.Dispose();   
+		//private void AcquisitionStopping()
+		//{
+		//	foreach( SwitchedChannel s in switchedChannels) s.AcquisitionFinishing();
+		//	inputTask.Dispose();
+  //          counterTaskCCD.Dispose();   
+  //          singlePointInputTask.Dispose();
+  //      }
+
+        private void AcquisitionStopping()
+        {
+            foreach (SwitchedChannel s in switchedChannels) s.AcquisitionFinishing();
+            inputTask.Dispose();
+            counterTaskCCD.Dispose();
             singlePointInputTask.Dispose();
+            // the CCD status and task-complete tasks are created in AcquisitionStarting() for every block,
+            // so they must be released here too, or the next block fails with DAQmx error -200089
+            // ("Task name specified conflicts with an existing task name").
+            if (CCDAcquireStatusTask != null) { CCDAcquireStatusTask.Dispose(); CCDAcquireStatusTask = null; }
+            if (CCDReadyStatusTask != null) { CCDReadyStatusTask.Dispose(); CCDReadyStatusTask = null; }
+            if (TaskCompleteTask != null) { TaskCompleteTask.Dispose(); TaskCompleteTask = null; }
         }
 
         // stop pattern output and release hardware
@@ -2333,6 +2524,32 @@ namespace EDMBlockHead.Acquire
         private void MagDummyAcquisitionStopping()
         {
             foreach (SwitchedChannel s in switchedChannels) s.AcquisitionFinishing();
+        }
+
+        // Abort the CCD burst acquisition on both CCDs (only used when a block is stopped/aborted midway;
+        // a block that completes normally lets the CCDs finish and save on their own).
+        // This tells the CCD loop to exit, after which it releases its buffer and sets its
+        // "ready for next block" flag, so the next block can start. Never throws.
+        private void AbortCCDBurst()
+        {
+            try
+            {
+                if (hardwareController != null)
+                {
+                    hardwareController.StopCCDBurst();
+                    Console.WriteLine("CCD burst acquisition aborted.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Could not abort the CCD burst acquisition: " + ex.Message);
+            }
+        }
+
+        // true if Stop block has been clicked (does not change the state, unlike CheckIfStopping)
+        private bool StopRequested()
+        {
+            lock (this) { return backendState == AcquisitorState.stopping; }
         }
 
         private bool CheckIfStopping() 

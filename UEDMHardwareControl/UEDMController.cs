@@ -50,13 +50,13 @@ namespace UEDMHardwareControl
         //Convention for monitor to plate mapping:
         //west -> monitor1
         //east -> monitor2
-        private static double westSlope = 1858;
-        private static double eastSlope = 2001;
+        private static double westSlope = 1;//1858
+        private static double eastSlope = 1;//2001
         private static double westFreq2AmpSlope = 1;
         private static double eastFreq2AmpSlope = 1;
-        private static double westOffset = 100900;
-        private static double eastOffset = 100900;
-        private static double currentMonitorMeasurementTime = 0.01;
+        private static double westOffset = 630;//100900
+        private static double eastOffset = 630;//100900
+        private static double currentMonitorMeasurementTime = 0.1;
 
         //HV plates
         private static double voltageOutputHigh = 7;
@@ -120,6 +120,9 @@ namespace UEDMHardwareControl
 
         // Stirap Synth
         HP8657ASynth greenSynth = (HP8657ASynth)Environs.Hardware.Instruments["green"];
+
+        // Novatech 426A dual channel RF synth
+        Novatech426ASynth novatechSynth = (Novatech426ASynth)Environs.Hardware.Instruments["Novatech2channels"];
 
         // Pressure gauges
         // The following gauges have the same voltage-mbar conversion is used for the AgilentFRG720Gauge.
@@ -246,10 +249,16 @@ namespace UEDMHardwareControl
                 AnalogSingleChannelReader reader = new AnalogSingleChannelReader(task.Stream);
 
                 task.Start();
-                double val = reader.ReadSingleSample();
-                task.Stop();
-                task.Control(TaskAction.Unreserve);
-                return val;
+                try
+                {
+                    return reader.ReadSingleSample();
+                }
+                finally
+                {
+                    // Always release the card, otherwise a failed read leaves it reserved and blocks every other task on it
+                    task.Stop();
+                    task.Control(TaskAction.Unreserve);
+                }
             }
             catch (Exception e)
             {
@@ -505,10 +514,10 @@ namespace UEDMHardwareControl
             window.ToggleCCDControls(false);
 
             // Pre-fill default values in UI
-            window.tbCCDAGain.Text = "100";
-            window.tbCCDBGain.Text = "100";
-            window.tbCCDAExposure.Text = "4.32";
-            window.tbCCDBExposure.Text = "4.83"; // based on 1.11 * 4.32 + deadtime
+            window.tbCCDAGain.Text = "1200";
+            window.tbCCDBGain.Text = "1200";
+            window.tbCCDAExposure.Text = CCDADefaultExposureMs.ToString("F3");
+            window.tbCCDBExposure.Text = CCDBDefaultExposureMs.ToString("F3"); // On 09/11/2026, we changed it to 4.87 ms
             window.tbCCDAFrameCount.Text = "20";
             window.comboBoxCCDTriggerMode.SelectedIndex = 1; // Burst mode
 
@@ -516,21 +525,22 @@ namespace UEDMHardwareControl
             // Shirley adds on 25/08. When input = -1, the condition in the corresponding function would fail, such that the parameters to each CCD is set separately. 
             if (window.checkboxTCPCCDA.Checked && ccdA != null)
             {
-                SetCCDGain(100, -1);
-                SetCCDExposureTime(4.32, -1);
+                SetCCDGain(1200, -1); // On 09/11/2026, we changed this from 100 to 1200
+                SetCCDExposureTime(CCDADefaultExposureMs, -1);
                 SetCCDFrameCount(20, -1);
 
             }
 
             if (window.checkboxTCPCCDB.Checked && ccdB != null)
             {
-                SetCCDGain(-1, 100);
-                SetCCDExposureTime(-1, 1.11 * 4.32 + 0.000033 * 1000);
+                SetCCDGain(-1, 1200); // On 09/11/2026, we changed this from 100 to 1200
+                SetCCDExposureTime(-1, CCDBDefaultExposureMs); // 
                 SetCCDFrameCount(-1, 20);
 
             }
 
             window.PDSamplePeriodTextBox.Text = "200"; // Default photodiode monitor input sample period 200 ms
+            InitialisePDMonitorUI(); // hardcoded PD gains + default laser power calibrations
         }
 
         #endregion
@@ -539,6 +549,7 @@ namespace UEDMHardwareControl
         {
             // Request that the PT monitoring thread stop
             StopPTMonitorPoll();
+            StopPDLiveMonitor();
             StopIMonitorPoll();
             StopFreqMonitorPoll();
 
@@ -3503,7 +3514,9 @@ namespace UEDMHardwareControl
         private int NeonFlowMonitorPollPeriod = 1000;
         private bool NeonFlowMonitorFlag;
         private bool NeonFlowSetPointFlag;
+        private bool SF6FlowSetPointFlag;
         private Object NeonFlowMonitorLock;
+        private bool pollNeonFlowController = true; // set false if the MKS PR4000B can't be reached, so the Alicat keeps being polled on its own
 
         internal void StartNeonFlowMonitorPoll()
         {
@@ -3519,6 +3532,8 @@ namespace UEDMHardwareControl
             NeonFlowMonitorLock = new Object();
             NeonFlowMonitorFlag = false;
             NeonFlowSetPointFlag = false;
+            SF6FlowSetPointFlag = false;
+            pollNeonFlowController = true; // retry the MKS PR4000B each time Start is pressed
             NeonFlowMonitorPollThread.Start();
         }
         internal void StopNeonFlowMonitorPoll()
@@ -3532,22 +3547,61 @@ namespace UEDMHardwareControl
                 Thread.Sleep(NeonFlowMonitorPollPeriod);
                 lock (NeonFlowMonitorLock)
                 {
-                    UpdateNeonFlowActMonitor();
-                    PlotLastNeonFlowAct();
-                    UpdateNeonFlowSetpointMonitor();
+                    if (pollNeonFlowController)
+                    {
+                        try
+                        {
+                            UpdateNeonFlowActMonitor();
+                            PlotLastNeonFlowAct();
+                            UpdateNeonFlowSetpointMonitor();
+                        }
+                        catch (Exception e)
+                        {
+                            // Stop polling the MKS only; the Alicat carries on
+                            HandleNeonFlowControllerError(e);
+                        }
+                    }
                     if (window.cbSF6Valve.Checked)
                     {
-                        UpdateSF6FlowActMonitor();
-                        UpdateSF6FlowSetpointMonitor();
+                        try
+                        {
+                            UpdateSF6FlowActMonitor();
+                            UpdateSF6FlowSetpointMonitor();
+                        }
+                        catch (Exception e)
+                        {
+                            HandleSF6FlowControllerError(e);
+                        }
                     }
                     if (NeonFlowSetPointFlag)
                     {
-                        neonFlowController.SetSetpoint(neonFlowChannelNumber, newNeonFlowSetpoint.ToString());
+                        NeonFlowSetPointFlag = false;
+                        if (pollNeonFlowController)
+                        {
+                            try
+                            {
+                                neonFlowController.SetSetpoint(neonFlowChannelNumber, newNeonFlowSetpoint.ToString());
+                            }
+                            catch (Exception e)
+                            {
+                                HandleNeonFlowControllerError(e);
+                            }
+                        }
+                    }
+                    if (SF6FlowSetPointFlag)
+                    {
                         if (window.cbSF6Valve.Checked)
                         {
-                            sf6FlowController.SetSetpoint(sF6FlowChannelNumber, newSF6FlowSetpoint.ToString());
+                            try
+                            {
+                                sf6FlowController.SetSetpoint(sF6FlowChannelNumber, newSF6FlowSetpoint.ToString());
+                            }
+                            catch (Exception e)
+                            {
+                                HandleSF6FlowControllerError(e);
+                            }
                         }
-                        NeonFlowSetPointFlag = false;
+                        SF6FlowSetPointFlag = false;
                     }
                     if (NeonFlowMonitorFlag)
                     {
@@ -3564,12 +3618,36 @@ namespace UEDMHardwareControl
             window.EnableControl(window.btSetNewSF6FlowSetpoint, false);
         }
 
+        // If the MKS PR4000B doesn't respond or its port can't be opened, the poll loop stops and tells the user, rather than crashing the app.
+        private void HandleNeonFlowControllerError(Exception e)
+        {
+            pollNeonFlowController = false;
+            string message = "Could not communicate with the MKS PR4000B (helium/neon) flow controller, so it will not be polled until Start is pressed again. "
+                + "The Alicat SF6 flow controller is unaffected and keeps being polled.\n\n"
+                + "If you do want the PR4000B, check it is powered and on the right COM port (and that nothing else, e.g. NI MAX, has the port open).\n\n"
+                + e.GetType().Name + ": " + e.Message;
+            // BeginInvoke so the poll thread isn't blocked while the message box is open
+            window.BeginInvoke(new Action(() => MessageBox.Show(message, "MKS flow controller error", MessageBoxButtons.OK)));
+        }
+
+        // If the Alicat doesn't respond (e.g. wrong COM port or unit ID), stop polling it rather than crashing the app.
+        private void HandleSF6FlowControllerError(Exception e)
+        {
+            window.SetCheckBoxCheckedStatus(window.cbSF6Valve, false);
+            string message = "Lost communication with the Alicat SF6 flow controller, so it has been disabled (\"Use Alicat?\" unticked).\n\n"
+                + "Check the COM port and unit ID, then tick the box again to retry.\n\n" + e.GetType().Name + ": " + e.Message;
+            // BeginInvoke so the poll thread isn't blocked while the message box is open
+            window.BeginInvoke(new Action(() => MessageBox.Show(message, "Alicat flow controller error", MessageBoxButtons.OK)));
+        }
+
         public void SetNeonFlowSetpoint()
         {
-            if (Double.TryParse(window.tbNewHeliumFlowSetPoint.Text, out newNeonFlowSetpoint))
+            double setpoint;
+            if (Double.TryParse(window.tbNewHeliumFlowSetPoint.Text, out setpoint))
             {
-                if (newNeonFlowSetpoint <= neonFlowUpperLimit & neonFlowLowerLimit <= newNeonFlowSetpoint)
+                if (setpoint <= neonFlowUpperLimit & neonFlowLowerLimit <= setpoint)
                 {
+                    newNeonFlowSetpoint = setpoint; // only store the setpoint once it has passed validation
                     NeonFlowSetPointFlag = true; // set flag that will trigger the setpoint to be changed in NeonFlowActMonitorPollWorker()
                 }
                 else MessageBox.Show("Setpoint request is outside of the MKS PR4000B flow range (" + neonFlowLowerLimit.ToString() + " - " + neonFlowUpperLimit.ToString() + " SCCM)", "User input exception", MessageBoxButtons.OK);
@@ -3579,13 +3657,15 @@ namespace UEDMHardwareControl
 
         public void SetSF6FlowSetpoint()
         {
-            if (Double.TryParse(window.tbNewSF6FlowSetpoint.Text, out newSF6FlowSetpoint))
+            double setpoint;
+            if (Double.TryParse(window.tbNewSF6FlowSetpoint.Text, out setpoint))
             {
-                if (newNeonFlowSetpoint <= neonFlowUpperLimit & neonFlowLowerLimit <= newNeonFlowSetpoint)
+                if (setpoint <= sF6FlowUpperLimit & sF6FlowLowerLimit <= setpoint)
                 {
-                    NeonFlowSetPointFlag = true; // set flag that will trigger the setpoint to be changed in NeonFlowActMonitorPollWorker()
+                    newSF6FlowSetpoint = setpoint; // only store the setpoint once it has passed validation
+                    SF6FlowSetPointFlag = true; // set flag that will trigger the setpoint to be changed in NeonFlowActMonitorPollWorker()
                 }
-                else MessageBox.Show("Setpoint request is outside of the Alicat flow range (" + neonFlowLowerLimit.ToString() + " - " + neonFlowUpperLimit.ToString() + " SCCM)", "User input exception", MessageBoxButtons.OK);
+                else MessageBox.Show("Setpoint request is outside of the Alicat flow range (" + sF6FlowLowerLimit.ToString() + " - " + sF6FlowUpperLimit.ToString() + " SCCM)", "User input exception", MessageBoxButtons.OK);
             }
             else MessageBox.Show("Unable to parse setpoint string. Ensure that a number has been written, with no additional non-numeric characters.", "", MessageBoxButtons.OK);
         }
@@ -3678,6 +3758,98 @@ namespace UEDMHardwareControl
                 Console.WriteLine(String.Concat("Could not connect with exception ", errorMsg));
             }
         }
+
+        #region Target serial move (move N before each block)
+
+        // Number of steps for a serial "move N", read from the Target stepper box.
+        public int targetMoveSteps
+        {
+            get
+            {
+                string text = window.GetTextBoxText(window.TargetMoveStepsTextBox);
+                int steps;
+                if (Int32.TryParse(text.Trim(), out steps)) return steps;
+                throw new FormatException(String.Concat("Target move steps \"", text, "\" is not a whole number."));
+            }
+            set
+            {
+                window.SetTextBox(window.TargetMoveStepsTextBox, value.ToString());
+            }
+        }
+
+        // Whether MoveTargetBeforeBlock() should actually move the target.
+        public bool moveTargetBeforeBlock
+        {
+            get
+            {
+                return window.GetCheckBoxCheckedStatus(window.TargetMoveBeforeBlockCBox);
+            }
+            set
+            {
+                window.SetCheckBoxCheckedStatus(window.TargetMoveBeforeBlockCBox, value);
+            }
+        }
+
+        public int targetStepsMovedTotal = 0;
+
+        /// <summary>
+        /// Serial "move N" right now. Returns true if the controller replied AOK.
+        /// </summary>
+        public bool MoveTarget(int steps)
+        {
+            try
+            {
+                string response = targetStepperControl.Move(steps);
+                bool ok = response != null && response.Contains("AOK");
+                if (ok) targetStepsMovedTotal += steps;
+                window.SetTextBox(window.TargetMoveStatusTextBox, String.Concat(
+                    DateTime.Now.ToString("HH:mm:ss"), "  move ", steps.ToString(),
+                    ok ? " OK" : String.Concat(" FAILED (", (response ?? "").Trim(), ")"),
+                    "   total: ", targetStepsMovedTotal.ToString()));
+                return ok;
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine(String.Concat("Could not move target with exception ", e.ToString()));
+                window.SetTextBox(window.TargetMoveStatusTextBox, String.Concat(
+                    DateTime.Now.ToString("HH:mm:ss"), "  move ", steps.ToString(), " FAILED (no connection)"));
+                return false;
+            }
+        }
+
+        // "Move N now" button
+        public void MoveTarget()
+        {
+            int steps;
+            try { steps = targetMoveSteps; }
+            catch (FormatException e) { MessageBox.Show(e.Message, "User input exception", MessageBoxButtons.OK); return; }
+            MoveTarget(steps);
+        }
+
+        /// <summary>
+        /// Call from a block loop script just before each block, e.g.
+        ///     hc.MoveTargetBeforeBlock()
+        ///     bh.AcquireWithoutCCDsAndWait()
+        /// Does nothing (returns 0) unless "Serial move N before each block" is
+        /// ticked on the Flow Controllers tab. Otherwise sends "move N" and
+        /// returns N, or 0 if the move failed. The return value can be stored
+        /// in the block config if you want it recorded.
+        /// </summary>
+        public int MoveTargetBeforeBlock()
+        {
+            if (!moveTargetBeforeBlock) return 0;
+            int steps;
+            try { steps = targetMoveSteps; }
+            catch (FormatException e)
+            {
+                Console.WriteLine(e.Message);
+                window.SetTextBox(window.TargetMoveStatusTextBox, "Before-block move skipped: steps box is not a whole number");
+                return 0;
+            }
+            return MoveTarget(steps) ? steps : 0;
+        }
+
+        #endregion
 
         public bool targetStepDirection
         {
@@ -7104,6 +7276,20 @@ namespace UEDMHardwareControl
         #region STIRAP RF
         private const double greenSynthOffAmplitude = -130.0;
 
+        // The HP8657A can't report its settings over GPIB, so the readback boxes show the last values this program sent to it
+        private double greenSynthLastFrequency = Double.NaN;
+        private double greenSynthLastAmplitude = Double.NaN;
+
+        public void DisplayGreenSynthLastSettings()
+        {
+            window.SetTextBox(window.tbStirapRFFreqMon, Double.IsNaN(greenSynthLastFrequency) ? "Not set" : String.Format("{0:F5}", greenSynthLastFrequency));
+            string amplitudeText;
+            if (Double.IsNaN(greenSynthLastAmplitude)) amplitudeText = "Not set";
+            else if (greenSynthLastAmplitude == greenSynthOffAmplitude) amplitudeText = "Off";
+            else amplitudeText = greenSynthLastAmplitude.ToString();
+            window.SetTextBox(window.tbStirapRFAmpMon, amplitudeText);
+        }
+
         public double GreenSynthOnFrequency
         {
             get
@@ -7175,7 +7361,9 @@ namespace UEDMHardwareControl
                 MessageBox.Show("Disconnect error: " + e.Message);
             }
             greenSynth.Frequency = value;
+            greenSynthLastFrequency = value;
             window.SetTextBox(window.tbStirapRFFrequency, String.Format("{0:F5}", value));
+            DisplayGreenSynthLastSettings();
             try
             {
                 greenSynth.Disconnect();
@@ -7201,12 +7389,17 @@ namespace UEDMHardwareControl
             {
                 if (enable)
                 {
-                    greenSynth.Frequency = GreenSynthOnFrequency;
-                    greenSynth.Amplitude = GreenSynthOnAmplitude;
+                    double frequency = GreenSynthOnFrequency;
+                    double amplitude = GreenSynthOnAmplitude;
+                    greenSynth.Frequency = frequency;
+                    greenSynthLastFrequency = frequency;
+                    greenSynth.Amplitude = amplitude;
+                    greenSynthLastAmplitude = amplitude;
                 }
                 else
                 {
                     greenSynth.Amplitude = greenSynthOffAmplitude;
+                    greenSynthLastAmplitude = greenSynthOffAmplitude;
                 }
             }
 
@@ -7214,6 +7407,7 @@ namespace UEDMHardwareControl
             {
                 MessageBox.Show("Error while setting parameters: " + e.Message);
             }
+            DisplayGreenSynthLastSettings();
 
             try
             {
@@ -7224,6 +7418,13 @@ namespace UEDMHardwareControl
                 MessageBox.Show("Disconnect error: " + e.Message);
             }
 
+        }
+
+        // Called remotely (e.g. by ScanMaster's synth frequency output plugin at the end of a scan) to put the
+        // synth back to the settings in the Stirap RF box: on with its frequency/amplitude, or off
+        public void RestoreGreenSynthToUISettings()
+        {
+            window.Invoke(new Action(() => EnableGreenSynth(GreenSynthEnabled)));
         }
 
         public void SwitchStirapAOMfrequency(bool state)
@@ -7253,6 +7454,81 @@ namespace UEDMHardwareControl
             if (vIn < vMin) return vMin;
             if (vIn > vMax) return vMax;
             return vIn;
+        }
+
+        #endregion
+
+        #region Novatech 426A RF
+        // Each channel of the Novatech is set independently. The channel combo box selects which one
+        // the frequency/amplitude boxes and the readback boxes refer to.
+
+        private Novatech426ASynth.Novatech426AChannel SelectedNovatechChannel
+        {
+            get
+            {
+                int channel = window.comboBoxNovatechChannel.SelectedIndex;
+                return novatechSynth.Channel(channel < 0 ? 0 : channel);
+            }
+        }
+
+        public void UpdateNovatechUsingUIInput()
+        {
+            if (novatechSynth == null)
+            {
+                MessageBox.Show("Novatech 426A not found in hardware instruments.", "Novatech", MessageBoxButtons.OK);
+                return;
+            }
+            if (!Double.TryParse(window.tbNovatechFrequency.Text, out double frequency))
+            {
+                MessageBox.Show("Unable to parse Novatech frequency. Check input is a number (MHz).", "User input exception", MessageBoxButtons.OK);
+                return;
+            }
+            if (!Int32.TryParse(window.tbNovatechAmplitude.Text, out int amplitude))
+            {
+                MessageBox.Show("Unable to parse Novatech amplitude. Check input is an integer between 0 and 1023.", "User input exception", MessageBoxButtons.OK);
+                return;
+            }
+
+            try
+            {
+                Novatech426ASynth.Novatech426AChannel channel = SelectedNovatechChannel;
+                channel.Frequency = frequency;
+                // Make sure the amplitude is actually written, even if the channel was previously set to 0
+                if (!channel.Enabled) channel.Enabled = true;
+                channel.Amplitude = amplitude;
+            }
+            catch (Exception e)
+            {
+                MessageBox.Show("Error while setting Novatech parameters: " + e.Message, "Novatech", MessageBoxButtons.OK);
+            }
+            DisplayNovatechChannelSettings();
+        }
+
+        public void QueryNovatech()
+        {
+            if (novatechSynth == null)
+            {
+                MessageBox.Show("Novatech 426A not found in hardware instruments.", "Novatech", MessageBoxButtons.OK);
+                return;
+            }
+            try
+            {
+                novatechSynth.ReadSettingsFromDevice();
+            }
+            catch (Exception e)
+            {
+                MessageBox.Show("Error while querying Novatech: " + e.Message, "Novatech", MessageBoxButtons.OK);
+            }
+            DisplayNovatechChannelSettings();
+        }
+
+        // Shows the last known (set or queried) values of the selected channel in the readback boxes
+        public void DisplayNovatechChannelSettings()
+        {
+            if (novatechSynth == null) return;
+            Novatech426ASynth.Novatech426AChannel channel = SelectedNovatechChannel;
+            window.SetTextBox(window.tbNovatechFreqMon, String.Format("{0:F6}", channel.Frequency));
+            window.SetTextBox(window.tbNovatechAmpMon, (channel.Enabled ? channel.Amplitude : 0).ToString());
         }
 
         #endregion
@@ -8295,7 +8571,7 @@ namespace UEDMHardwareControl
         public void InitialiseTCPforCCDA()
         {
             string nameCCDA = null;
-            string computerCCDA = "ULTRACOLD-EMCCD"; // ULTRACOLD-EMCCD PC
+            string computerCCDA = "ic-czc5347lb5"; // CCD PC
 
             // Resolve CCD A IP
             IPHostEntry hostInfoCCDA = Dns.GetHostEntry(computerCCDA);
@@ -8506,14 +8782,16 @@ namespace UEDMHardwareControl
 
                 if (exposureB >= 0 && ccdB != null)
                 {
-                    double secB = (1.11 * exposureB + 0.000033 * 1000.0) / 1000.0;
+                    // CCD B gets exactly the exposure asked for. (A hidden 1.08 * t + 0.033 ms correction here used to
+                    // turn the 4.828 ms in the CCD B box into 5.25 ms on the camera; removed on 27/11/2026.)
+                    double secB = exposureB / 1000.0;
                     ccdB.UpdateExposureTime(secB);
                     Console.WriteLine($"CCD B exposure set to {exposureB} ms");
                 }
 
                 // Show updated values back in ms
-                window.SetTextBox(window.tbCCDAExposure, exposureA.ToString("F3"));
-                window.SetTextBox(window.tbCCDBExposure, exposureB.ToString("F3"));
+                if (exposureA >= 0) window.SetTextBox(window.tbCCDAExposure, exposureA.ToString("F3"));
+                if (exposureB >= 0) window.SetTextBox(window.tbCCDBExposure, exposureB.ToString("F3"));
             }
 
 
@@ -8561,38 +8839,84 @@ namespace UEDMHardwareControl
                 window.SetTextBox(window.tbCCDBGain, gainB.ToString("F0"));
             }
 
+            // "Set Trigger" button on the CCD tab: uses the mode selected in the combo box and confirms with a message box.
             public void SetCCDTriggerModeRemote()
             {
                 int triggerMode = window.comboBoxCCDTriggerMode.SelectedIndex; // Get selected index from ComboBox
 
-                if (ccdA != null)
-                {
-                    ccdA.ApplySelectedTriggerSource(triggerMode);
-                }
+                SetCCDTriggerMode(triggerMode);
 
-                if (ccdB != null)
-                {
-                    ccdB.ApplySelectedTriggerSource(triggerMode);
-                }
+                MessageBox.Show($"CCD Trigger mode set to: {CCDTriggerModeLabel(triggerMode)}", "Trigger Mode Update");
+            }
 
-                string modeLabel;
+            public static string CCDTriggerModeLabel(int triggerMode)
+            {
                 switch (triggerMode)
                 {
-                    case 0:
-                        modeLabel = "Internal Trigger";
-                        break;
-                    case 1:
-                        modeLabel = "External Burst Trigger";
-                        break;
-                    case 2:
-                        modeLabel = "External Edge Trigger";
-                        break;
-                    default:
-                        modeLabel = "Unknown";
-                        break;
+                    case 0: return "Internal Trigger";
+                    case 1: return "External Burst Trigger";
+                    case 2: return "External Edge Trigger";
+                    default: return "Unknown";
                 }
+            }
 
-                MessageBox.Show($"CCD Trigger mode set to: {modeLabel}", "Trigger Mode Update");
+            // Sets the trigger mode on both connected CCDs (0 = internal, 1 = external burst, 2 = external edge)
+            // and shows it in the CCD tab's combo box. No message box, so it can be called from a script.
+            // Returns true if every connected CCD accepted the mode.
+            public bool SetCCDTriggerMode(int triggerMode)
+            {
+                bool ok = true;
+                if (ccdA != null) ok &= ccdA.ApplySelectedTriggerSource(triggerMode);
+                if (ccdB != null) ok &= ccdB.ApplySelectedTriggerSource(triggerMode);
+                Console.WriteLine($"CCD trigger mode set to {CCDTriggerModeLabel(triggerMode)} (accepted by all connected CCDs: {ok})");
+
+                if (triggerMode >= 0 && triggerMode < window.comboBoxCCDTriggerMode.Items.Count)
+                    window.Invoke(new Action(() => window.comboBoxCCDTriggerMode.SelectedIndex = triggerMode));
+                return ok;
+            }
+
+            // Default burst-mode exposure times (ms). CCD B is set independently of CCD A (since 09/11/2026: 4.87 ms),
+            // and is sent to the camera exactly as given. Keep ScanMaster's CCDModulatedAnalogShotGathererPlugin in step.
+            public const double CCDADefaultExposureMs = 4.32;
+            public const double CCDBDefaultExposureMs = 4.87;
+
+            // For scripts: ticks the CCD A / CCD B TCP check boxes to match the connections made with
+            // InitialiseTCPforCCDA/B, and enables the CCD tab controls, as clicking the check boxes would.
+            public void UpdateCCDConnectionUI()
+            {
+                window.Invoke(new Action(() =>
+                {
+                    window.checkboxTCPCCDA.Checked = ccdA != null;
+                    window.checkboxTCPCCDB.Checked = ccdB != null;
+                    window.ToggleCCDControls(ccdA != null || ccdB != null);
+                }));
+            }
+
+            // For scripts: reads the settings back from both CCDs. Talks to the CCD PCs, so it also checks the connections.
+            // Returns { gainA, gainB, exposureA (ms), exposureB (ms), frameCountA, frameCountB, temperatureA (C), temperatureB (C) };
+            // NaN for a CCD that is not connected or does not answer.
+            public double[] GetCCDSettings()
+            {
+                double[] s = new double[8];
+                for (int i = 0; i < s.Length; i++) s[i] = double.NaN;
+                csAcq4.CCDController[] ccds = { ccdA, ccdB };
+                string[] names = { "CCD A", "CCD B" };
+                for (int c = 0; c < 2; c++)
+                {
+                    if (ccds[c] == null) continue;
+                    try
+                    {
+                        s[0 + c] = ccds[c].GetGainValue();
+                        s[2 + c] = ccds[c].GetExposureTime() * 1000.0;
+                        s[4 + c] = ccds[c].GetFrameCountforHardwareController();
+                        s[6 + c] = ccds[c].GetSensorTemperature();
+                    }
+                    catch (Exception e)
+                    {
+                        Console.WriteLine($"Could not read the settings of {names[c]}: {e.Message}");
+                    }
+                }
+                return s;
             }
 
 
@@ -8677,9 +9001,17 @@ namespace UEDMHardwareControl
             {
                 string nameMeassgae = $"{cluster}_{blockIndex:D5}";
 
+                Stopwatch notReadyTimer = Stopwatch.StartNew();
+                long nextReportMs = 10000;
                 while (!IsCCDReady())
                 {
                     Thread.Sleep(1);
+                    if (notReadyTimer.ElapsedMilliseconds > nextReportMs)
+                    {
+                        Console.WriteLine($"Still waiting for CCDs to be ready ({nextReportMs / 1000} s): CCDA ready = {ccdA.IsCCDReadyForNextBlock()}, CCDB ready = {ccdB.IsCCDReadyForNextBlock()}. "
+                            + "If a block was stopped midway, the CCD burst may still be running; StopCCDBurst() will end it.");
+                        nextReportMs += 10000;
+                    }
                 }
                 try
                 {
@@ -8772,14 +9104,14 @@ namespace UEDMHardwareControl
 
             }
 
-            // CCD External Burst Mode 
+            // CCD External Burst Mode for BlockHead
             public void StartBurstAcquisition()
             {
                 System.Threading.Tasks.Task.Run(() =>
                {
                    try
                    {
-                       ccdA.StartBurstAcquisition();
+                       ccdA.StartBurstAcquisitionBlockHead();
                        Console.WriteLine("CCD A started burst acquisition.");
                    }
                    catch (Exception ex)
@@ -8792,7 +9124,7 @@ namespace UEDMHardwareControl
                 {
                     try
                     {
-                        ccdB.StartBurstAcquisition();
+                        ccdB.StartBurstAcquisitionBlockHead();
                         Console.WriteLine("CCD B started burst acquisition.");
                     }
                     catch (Exception ex)
@@ -8802,77 +9134,79 @@ namespace UEDMHardwareControl
                 });
             }
 
-            //public void StartBurstAcquisition()
-            //{
-            //    bool readyA, readyB;
 
-            //    // Query readiness of both CCDs
-            //    IsCCDReady(out readyA, out readyB);
+            
+        //public void StartBurstAcquisition()
+        //{
+        //    bool readyA, readyB;
 
-            //    while ((ccdA != null && !readyA) || (ccdB != null && !readyB))
-            //    {
-            //        Thread.Sleep(1);
-            //        IsCCDReady(out readyA, out readyB); //re-check
-            //    }
+        //    // Query readiness of both CCDs
+        //    IsCCDReady(out readyA, out readyB);
 
-            //    if (readyA && !readyB)
-            //    {
-            //        System.Threading.Tasks.Task.Run(() =>
-            //        {
-            //            try
-            //            {
-            //                ccdA.StartBurstAcquisition();
-            //                Console.WriteLine("CCD A started burst acquisition.");
-            //            }
-            //            catch (Exception ex)
-            //            {
-            //                Console.WriteLine("CCD A burst acquisition error", ex);
-            //            }
-            //        });
-            //    }
+        //    while ((ccdA != null && !readyA) || (ccdB != null && !readyB))
+        //    {
+        //        Thread.Sleep(1);
+        //        IsCCDReady(out readyA, out readyB); //re-check
+        //    }
 
-            //    else if (!readyA && readyB)
-            //    {
-            //        System.Threading.Tasks.Task.Run(() =>
-            //        {
-            //            try
-            //            {
-            //                ccdB.StartBurstAcquisition();
-            //                Console.WriteLine("CCD B started burst acquisition.");
-            //            }
-            //            catch (Exception ex)
-            //            {
-            //                Console.WriteLine("CCD B burst acquisition error", ex);
-            //            }
-            //        });
-            //    }
+        //    if (readyA && !readyB)
+        //    {
+        //        System.Threading.Tasks.Task.Run(() =>
+        //        {
+        //            try
+        //            {
+        //                ccdA.StartBurstAcquisition();
+        //                Console.WriteLine("CCD A started burst acquisition.");
+        //            }
+        //            catch (Exception ex)
+        //            {
+        //                Console.WriteLine("CCD A burst acquisition error", ex);
+        //            }
+        //        });
+        //    }
 
-            //    else if (readyA && readyB)
-            //    {
-            //        System.Threading.Tasks.Task.Run(() =>
-            //        {
-            //            try
-            //            {
-            //                ccdA.StartBurstAcquisition();
-            //                ccdB.StartBurstAcquisition();
-            //                Console.WriteLine("CCD A and CCD B started burst acquisition.");
-            //            }
-            //            catch (Exception ex)
-            //            {
-            //                Console.WriteLine("CCD burst acquisition error", ex);
-            //            }
-            //        });
-            //    }
+        //    else if (!readyA && readyB)
+        //    {
+        //        System.Threading.Tasks.Task.Run(() =>
+        //        {
+        //            try
+        //            {
+        //                ccdB.StartBurstAcquisition();
+        //                Console.WriteLine("CCD B started burst acquisition.");
+        //            }
+        //            catch (Exception ex)
+        //            {
+        //                Console.WriteLine("CCD B burst acquisition error", ex);
+        //            }
+        //        });
+        //    }
 
-            //    else
-            //    {
-            //        Console.WriteLine("Neither CCD is ready for burst acquisition. Skipping...");
-            //    }
+        //    else if (readyA && readyB)
+        //    {
+        //        System.Threading.Tasks.Task.Run(() =>
+        //        {
+        //            try
+        //            {
+        //                ccdA.StartBurstAcquisition();
+        //                ccdB.StartBurstAcquisition();
+        //                Console.WriteLine("CCD A and CCD B started burst acquisition.");
+        //            }
+        //            catch (Exception ex)
+        //            {
+        //                Console.WriteLine("CCD burst acquisition error", ex);
+        //            }
+        //        });
+        //    }
 
-            //}
-            // NOTE: this method should only be called when ABORTING the current acquisition.
-            // otherwise, the burst mode will stop and save all files automatically itself when the scan finishes.
-            public void StopCCDBurst()
+        //    else
+        //    {
+        //        Console.WriteLine("Neither CCD is ready for burst acquisition. Skipping...");
+        //    }
+
+        //}
+        // NOTE: this method should only be called when ABORTING the current acquisition.
+        // otherwise, the burst mode will stop and save all files automatically itself when the scan finishes.
+        public void StopCCDBurst()
             {
                 ccdA.StopBurstAcquisition();
                 ccdB.StopBurstAcquisition();
@@ -9008,41 +9342,78 @@ namespace UEDMHardwareControl
         private double[] pdVoltages = new double[8];
         private double[] pdPowers = new double[8];
 
-        private System.Windows.Forms.ComboBox[] pdGainComboBoxes => new System.Windows.Forms.ComboBox[] {
-            window.PD1GainComboBox, window.PD2GainComboBox, window.PD3GainComboBox, window.PD4GainComboBox,
-            window.PD5GainComboBox, window.PD6GainComboBox, window.PD7GainComboBox, window.PD8GainComboBox
-        };
+        // Photodiode amplifier gains are fixed in hardware, so they are hardcoded here and only displayed on the UI.
+        // Change an entry here if a PD's gain switch is moved (and re-calibrate that PD).
+        public static readonly string[] PDGainSettings = {
+            "Gain 2", "Gain 2", "Gain 2", "Gain 2", "Gain 2", "Gain 2", "Gain 2", "Gain 2" };
 
-        // Input Stray Power = slopeA * Voltage + interceptA. This differs by the gain user chooses for the specific PD. The first one is the most sensitive gain (gain 1).
-        // This should apply to all PDs. To be determined by calibration.
-        private double[] slopeA = {0.0382, 0.355, 1, 1};
-        private double[] interceptA = {0.00195, -0.0278, 0, 0};
-        // Monitoring Power = slopeB * Input Stray Power + interceptB. This varies case by case, depending on both the gain used and
-        // the conversion factor between the captured stray light and corresponding monitoring power. To be determined.
-        private double[] slopeB = {556, 147, 1, 1, 1, 1, 1, 1};
-        private double[] interceptB = {1.55, -4.84, 0, 0, 0, 0, 0, 0};
+        // Default calibration for each laser, linear fit: Monitored Power (mW) = a * Voltage (V) + b
+        // Index 0..7 = PD1..PD8. double.NaN = not yet calibrated (power shows N/A, status light stays grey).
+        // TODO: fill in the fitted values for each laser at the gain above.
+        // Calibrations entered 19/11/2026 (all at Gain 2):
+        //   PD1 v0 horizontal cooling: P = 911 V - 75.6
+        //   PD4 Raman splitter:        P = 379 V - 8.88
+        //   PD5 Raman recombiner:      P = 428 V - 2.06
+        //   PD6 Probe A:               P = 17.1 V + 2.55
+        //                                                       PD1      PD2         PD3         PD4     PD5     PD6    PD7         PD8
+        public static readonly double[] PDDefaultCalSlope     = { 911.0,   double.NaN, double.NaN, 379.0,  428.0,  17.1,  double.NaN, double.NaN }; // a (mW/V)
+        public static readonly double[] PDDefaultCalIntercept = { -75.6,   double.NaN, double.NaN, -8.88,  -2.06,  2.55,  double.NaN, double.NaN }; // b (mW)
 
-        private double ConvertVoltageToPower(double voltage, int gainIndex)
+        // Live values; start at the defaults and can be overridden from the UI (not saved between sessions).
+        private readonly double[] pdCalSlope = (double[])PDDefaultCalSlope.Clone();
+        private readonly double[] pdCalIntercept = (double[])PDDefaultCalIntercept.Clone();
+        // Threshold power (mW) for each laser's status light. NaN = no threshold set.
+        // Default thresholds, editable on the UI. v0 horizontal cooling (PD1) 100 mW (PD2 blank until calibrated); Raman splitter/recombiner (PD4, PD5) 200 mW; Probe A (PD6) 18 mW.
+        //                                                        PD1    PD2    PD3         PD4    PD5    PD6   PD7         PD8
+        public static readonly double[] PDDefaultThresholds = { 100.0, double.NaN, double.NaN, 200.0, 200.0, 18.0, double.NaN, double.NaN };
+        private readonly double[] pdThresholds = (double[])PDDefaultThresholds.Clone();
+
+        public void SetPDCalibration(int channel, double slope, double intercept)
         {
-            if (gainIndex < 0 ||
-                gainIndex >= slopeA.Length ||
-                gainIndex >= interceptA.Length ||
-                gainIndex >= slopeB.Length ||
-                gainIndex >= interceptB.Length)
-            {
-                gainIndex = 0;
-            }
+            if (channel < 0 || channel >= 8) return;
+            pdCalSlope[channel] = slope;
+            pdCalIntercept[channel] = intercept;
+        }
 
-            double slope = slopeB[gainIndex] * slopeA[gainIndex];
-            double intercept =
-                slopeB[gainIndex] * interceptA[gainIndex] +
-                interceptB[gainIndex];
+        // Copies of the live calibration (index 0..7 = PD1..PD8), i.e. the defaults above plus any edits made on the UI.
+        // Used by EDMBlockHead to record the calibration in the block config. NaN = not calibrated.
+        public double[] GetPDCalibrationSlopes() { return (double[])pdCalSlope.Clone(); }
+        public double[] GetPDCalibrationIntercepts() { return (double[])pdCalIntercept.Clone(); }
 
+        // Name of the laser each PD monitors, as shown in the "Monitored Laser" column of the PD monitor tab.
+        // Copied from the UI labels when the window loads (InitialisePDMonitorUI), so it can be read from any thread.
+        private string[] pdLaserNames = { "PD1", "PD2", "PD3", "PD4", "PD5", "PD6", "PD7", "PD8" };
+        public string[] GetPDLaserNames() { return (string[])pdLaserNames.Clone(); }
+
+        public void SetPDThreshold(int channel, double thresholdMw)
+        {
+            if (channel < 0 || channel >= 8) return;
+            pdThresholds[channel] = thresholdMw;
+        }
+
+        private static double ConvertVoltageToPower(double voltage, double slope, double intercept)
+        {
+            if (double.IsNaN(voltage) || double.IsNaN(slope) || double.IsNaN(intercept)) return double.NaN;
             return slope * voltage + intercept;
         }
 
+        // Fill the gain labels and calibration boxes with the hardcoded values. Called once when the window loads.
+        public void InitialisePDMonitorUI()
+        {
+            window.PDSuppressTextEvents = true; // don't let filling a before b overwrite the intercepts
+            for (int i = 0; i < 8; i++)
+            {
+                window.PDGainLabels[i].Text = PDGainSettings[i];
+                string laserName = window.PDLaserNameLabels[i].Text.Trim();
+                if (laserName != "") pdLaserNames[i] = laserName;
+                window.PDCalATextBoxes[i].Text = double.IsNaN(pdCalSlope[i]) ? "" : pdCalSlope[i].ToString("G6", CultureInfo.InvariantCulture);
+                window.PDCalBTextBoxes[i].Text = double.IsNaN(pdCalIntercept[i]) ? "" : pdCalIntercept[i].ToString("G6", CultureInfo.InvariantCulture);
+                window.PDThresholdTextBoxes[i].Text = double.IsNaN(pdThresholds[i]) ? "" : pdThresholds[i].ToString("G6", CultureInfo.InvariantCulture);
+            }
+            window.PDSuppressTextEvents = false;
+            RefreshPDDisplayFromLatest();
+        }
 
-        private readonly object pdReadLock = new object();
 
         private double SafeReadPD(NationalInstruments.DAQmx.Task task)
         {
@@ -9050,7 +9421,9 @@ namespace UEDMHardwareControl
 
             try
             {
-                lock (pdReadLock)
+                // The PDs are on the same DAQ card as the pressure gauges and other monitors, so share their lock.
+                // Using a separate lock let PD reads overlap with pressure reads, giving DAQmx error -50103 (resource reserved).
+                lock (HardwareControllerDAQCardLock)
                 {
                     return ReadAnalogInput(task);
                 }
@@ -9072,8 +9445,11 @@ namespace UEDMHardwareControl
         private readonly object pdSnapshotLock = new object();
         private PDSnapshot latestSnapshot;
 
-        public PDSnapshot AcquirePDSnapshot(int[] snapshotGainIndexes = null)
+        public PDSnapshot AcquirePDSnapshot(double[] slopes = null, double[] intercepts = null)
         {
+            slopes = slopes ?? pdCalSlope;
+            intercepts = intercepts ?? pdCalIntercept;
+
             lock (pdSnapshotLock)
             {
                 double[] v = ReadPDArray(); // single DAQ entry point
@@ -9084,20 +9460,7 @@ namespace UEDMHardwareControl
                 for (int i = 0; i < 8; i++)
                 {
                     voltages[i] = v[i];
-
-                    if (!double.IsNaN(v[i]))
-                    {
-                        int gainIdx =
-                            snapshotGainIndexes != null
-                                ? snapshotGainIndexes[i]
-                                : pdGainComboBoxes[i].SelectedIndex;
-
-                        powers[i] = ConvertVoltageToPower(v[i], gainIdx);
-                    }
-                    else
-                    {
-                        powers[i] = double.NaN;
-                    }
+                    powers[i] = ConvertVoltageToPower(v[i], slopes[i], intercepts[i]);
                 }
 
                 latestSnapshot = new PDSnapshot
@@ -9119,9 +9482,9 @@ namespace UEDMHardwareControl
             }
         }
 
-        public void PollPDMonitor(int[] snapshotGainIndexes = null)
+        public void PollPDMonitor()
         {
-            AcquirePDSnapshot(snapshotGainIndexes);
+            AcquirePDSnapshot();
         }
 
         public double[] ReadPDArray()
@@ -9162,34 +9525,92 @@ namespace UEDMHardwareControl
         //    }
         //}
 
+        // Read the PDs and refresh the whole table (voltages, powers, status lights)
         public void UpdatePDVMonitorUI()
         {
             var snapshot = AcquirePDSnapshot();
+            ShowPDValues(snapshot.Voltages);
+        }
 
-            System.Windows.Forms.TextBox[] pdTextBoxes = {
-                window.PD1MonitorTextBox,
-                window.PD2MonitorTextBox,
-                window.PD3MonitorTextBox,
-                window.PD4MonitorTextBox,
-                window.PD5MonitorTextBox,
-                window.PD6MonitorTextBox,
-                window.PD7MonitorTextBox,
-                window.PD8MonitorTextBox
-            };
+        // Re-display the last reading with the current calibration/thresholds, without touching the DAQ.
+        // Used when the user edits a calibration or threshold box.
+        public void RefreshPDDisplayFromLatest()
+        {
+            var snapshot = GetLatestPDSnapshot();
+            ShowPDValues(snapshot.Voltages); // null before the first read -> shows blanks / grey lights
+        }
 
-            bool displayAsPower = window.PDConvertToMwCheckBox.Checked;
+        private void ShowPDValues(double[] voltages)
+        {
+            System.Drawing.Color ok = System.Drawing.Color.LimeGreen, bad = System.Drawing.Color.Red, unknown = System.Drawing.Color.Gray;
+            bool anyBelow = false, anyAbove = false;
 
             for (int i = 0; i < 8; i++)
             {
-                double val = displayAsPower
-                    ? snapshot.Powers[i]
-                    : snapshot.Voltages[i];
+                double v = voltages == null ? double.NaN : voltages[i];
+                double p = ConvertVoltageToPower(v, pdCalSlope[i], pdCalIntercept[i]);
+                double threshold = pdThresholds[i];
 
-                window.SetTextBox(
-                    pdTextBoxes[i],
-                    double.IsNaN(val) ? "N/A" : val.ToString("N4")
-                );
+                window.SetTextBox(window.PDVoltageTextBoxes[i], voltages == null ? "" : (double.IsNaN(v) ? "N/A" : v.ToString("N4")));
+                window.SetTextBox(window.PDPowerTextBoxes[i], voltages == null ? "" : (double.IsNaN(p) ? "N/A" : p.ToString("N3")));
+
+                System.Drawing.Color light;
+                if (double.IsNaN(p) || double.IsNaN(threshold))
+                    light = unknown;            // no reading, no calibration, or no threshold set
+                else if (p >= threshold)
+                {
+                    light = ok;
+                    anyAbove = true;
+                }
+                else
+                {
+                    light = bad;
+                    anyBelow = true;
+                }
+                window.SetControlBackColor(window.PDStatusLights[i], light);
             }
+
+            // Overall light: red if any monitored laser is below threshold, green if all monitored ones are fine
+            window.SetControlBackColor(window.PDAllStatusLight, anyBelow ? bad : (anyAbove ? ok : unknown));
+        }
+
+        // ---- Live update: re-reads the PDs every Poll Period so the status lights track the lasers ----
+        private Thread pdLiveThread;
+        private volatile bool pdLiveRunning;
+
+        public void StartPDLiveMonitor()
+        {
+            if (pdLiveRunning) return;
+            pdLiveRunning = true;
+            pdLiveThread = new Thread(() =>
+            {
+                while (pdLiveRunning)
+                {
+                    int periodMs;
+                    string periodText;
+                    try { periodText = (string)window.Invoke(new Func<string>(() => window.PDSamplePeriodTextBox.Text)); }
+                    catch { break; } // window has gone
+                    if (!int.TryParse(periodText, out periodMs) || periodMs <= 0)
+                        periodMs = 200;
+                    try
+                    {
+                        UpdatePDVMonitorUI();
+                    }
+                    catch (Exception e)
+                    {
+                        // Window closing or a transient DAQ problem; don't kill the app
+                        Console.WriteLine("PD live update error: " + e.Message);
+                    }
+                    Thread.Sleep(periodMs);
+                }
+            });
+            pdLiveThread.IsBackground = true;
+            pdLiveThread.Start();
+        }
+
+        public void StopPDLiveMonitor()
+        {
+            pdLiveRunning = false;
         }
 
         private void PDLogWorker()
@@ -9211,14 +9632,15 @@ namespace UEDMHardwareControl
     };
 
             List<int> selectedChannels = new List<int>();
-            int[] savedGainIndexesSnapshot = new int[8];
+            // Freeze the calibration for the whole log so every row in the file uses the same equation
+            double[] logSlopes = (double[])pdCalSlope.Clone();
+            double[] logIntercepts = (double[])pdCalIntercept.Clone();
+            double[] logThresholds = (double[])pdThresholds.Clone();
 
             for (int i = 0; i < 8; i++)
             {
                 if (pdLogCheckBoxes[i].Checked)
                     selectedChannels.Add(i);
-
-                savedGainIndexesSnapshot[i] = pdGainComboBoxes[i].SelectedIndex;
             }
 
             if (selectedChannels.Count == 0)
@@ -9265,13 +9687,18 @@ namespace UEDMHardwareControl
                 {
                     writer.WriteLine($"Log Started,{DateTime.Now}");
 
-                    StringBuilder gainConfigLine = new StringBuilder("Channel Gain Indexes");
+                    StringBuilder gainConfigLine = new StringBuilder("Channel Gains");
+                    StringBuilder calLine = new StringBuilder("Calibration P(mW) = a*V + b");
+                    StringBuilder thresholdLine = new StringBuilder("Threshold (mW)");
                     foreach (int ch in selectedChannels)
                     {
-                        int currentGainIdx = savedGainIndexesSnapshot[ch];
-                        gainConfigLine.Append($",PD{ch + 1}_GainIndex:{currentGainIdx + 1}");
+                        gainConfigLine.Append($",PD{ch + 1}:{PDGainSettings[ch]}");
+                        calLine.Append($",PD{ch + 1}: a={logSlopes[ch].ToString(CultureInfo.InvariantCulture)} b={logIntercepts[ch].ToString(CultureInfo.InvariantCulture)}");
+                        thresholdLine.Append($",PD{ch + 1}:{(double.IsNaN(logThresholds[ch]) ? "none" : logThresholds[ch].ToString(CultureInfo.InvariantCulture))}");
                     }
                     writer.WriteLine(gainConfigLine.ToString());
+                    writer.WriteLine(calLine.ToString());
+                    writer.WriteLine(thresholdLine.ToString());
                     writer.WriteLine();
 
                     StringBuilder header = new StringBuilder();
@@ -9279,7 +9706,7 @@ namespace UEDMHardwareControl
                     foreach (int ch in selectedChannels)
                     {
                         header.Append($",PD{ch + 1} Voltage (V)");
-                        header.Append($",PD{ch + 1} Input Power (mW)");
+                        header.Append($",PD{ch + 1} Monitored Power (mW)");
                     }
                     writer.WriteLine(header.ToString());
 
@@ -9289,7 +9716,7 @@ namespace UEDMHardwareControl
                     while (!pdLogFlag && timer.ElapsedMilliseconds < totalDurationSeconds * 1000)
                     {
                         // Pass safe array tracking metrics to bypass WinForm execution block locks
-                        var snapshot = AcquirePDSnapshot(savedGainIndexesSnapshot);
+                        var snapshot = AcquirePDSnapshot(logSlopes, logIntercepts);
 
                         StringBuilder row = new StringBuilder();
                         row.Append(timer.ElapsedMilliseconds);
