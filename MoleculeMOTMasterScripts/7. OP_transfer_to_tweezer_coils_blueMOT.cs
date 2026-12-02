@@ -21,7 +21,7 @@ public class Patterns : MOTMasterScript
 
 
         Parameters["ThorCamExposure"] = 250;
-        Parameters["OrcaExposure"] = 1000;
+        Parameters["OrcaExposure"] = 2000;
 
         // Shim Coils
         Parameters["xShimLoadCurrent"] = -3.20;
@@ -52,7 +52,7 @@ public class Patterns : MOTMasterScript
         Parameters["tDropDuration"] = 1; //done
         Parameters["tImageExpo"] = 1000;
 
-        Parameters["tBlueMOTDuration"] = 30000;
+        Parameters["tBlueMOTDuration"] = 2000;
         Parameters["tBlueMOTField"] = 0.48; //0.48 Rb = 30G/cm
 
         Parameters["tCoilOffDur"] = 1; //done
@@ -188,7 +188,7 @@ public class Patterns : MOTMasterScript
 
         //  SETUP //
         // Optical pumping
-        p.AddEdge("QCLShutter", 0, true);
+        p.AddEdge("BXOpticalPumpingSwitch", 0, true);
 
         // Time of flight PMT trigger
         p.Pulse(patternStartBeforeQ, 2000, 10, "tofTrigger");
@@ -226,7 +226,7 @@ public class Patterns : MOTMasterScript
         p.AddEdge("TweezerChamberMOTShutter", Move2Start, false);
 
         // Optical pumping
-        p.DownPulse(OPStart, 0, (int)Parameters["OpticalPumpingDuration"], "QCLShutter");
+        p.DownPulse(OPStart, 0, (int)Parameters["OpticalPumpingDuration"], "BXOpticalPumpingSwitch");
 
         // Transport
         p.AddEdge("transportTrack", 0, true);

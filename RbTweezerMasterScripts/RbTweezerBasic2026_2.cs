@@ -14,7 +14,7 @@ public class Patterns : MOTMasterScript
         Parameters = new Dictionary<string, object>();
 
         // General
-        Parameters["PatternLength"] = 60000;
+        Parameters["PatternLength"] = 55000;
         Parameters["TCLBlockStart"] = 0;
         Parameters["tScanCount"] = 0;
         Parameters["BackgroundDrop"] = 0;
@@ -89,7 +89,7 @@ public class Patterns : MOTMasterScript
         Parameters["tMolassesDuration"] = 10000;
         Parameters["tDelay1"] = 1000;
         Parameters["tDelay2"] = 800;
-        Parameters["tMOTExposure"] = 1;
+        Parameters["tMOTExposure"] = 1000;
         Parameters["tTweezerExposure1"] = 5000;
         Parameters["tTweezerExposure2"] = 5000;
 
@@ -147,12 +147,12 @@ public class Patterns : MOTMasterScript
         p.Pulse(Img1Start, 0, (int)Parameters["tTweezerExposure1"], "tCoolSwitch"); 
         p.Pulse(Img1Start, 0, (int)Parameters["tTweezerExposure1"], "tRepSwitch"); 
         p.Pulse(Img1Start, 0, (int)Parameters["tTweezerExposure1"], "tHamCamTrig");         // Tweezer imaging trigger - initial image
-        p.Pulse(Img1Start, 0, (int)Parameters["tMOTExposure"], "tMOTCamTrig");              // MOT imaging trigger
+        p.Pulse(MOTCompressionStart - (int)Parameters["tMOTExposure"], 0, (int)Parameters["tMOTExposure"], "tMOTCamTrig");              // MOT imaging trigger
 
         // Imaging 2
         p.Pulse(Img2Start, 0, (int)Parameters["tTweezerExposure2"], "tCoolSwitch"); 
         p.Pulse(Img2Start, 0, (int)Parameters["tTweezerExposure2"], "tRepSwitch"); 
-        p.Pulse(Img2Start, 0, (int)Parameters["tTweezerExposure2"], "tHamCamTrig");         // Tweezer imaging trigger - final image
+        //p.Pulse(Img2Start, 0, (int)Parameters["tTweezerExposure2"], "tHamCamTrig");         // Tweezer imaging trigger - final image
 
         // END
         p.AddEdge("tCoolSwitch", End, true);

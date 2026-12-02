@@ -135,7 +135,7 @@ public class Patterns : MOTMasterScript
         int lightsoff = imageTime + 2000;
         int background = lightsoff + 10000;
 
-        p.AddEdge("QCLShutter", 0, true);
+        p.AddEdge("BXOpticalPumpingSwitch", 0, true);
 
         //  SETUP //
         p.Pulse(patternStartBeforeQ, 0, (int)Parameters["QSwitchPulseDuration"], "DDS_Analog_Trg");
@@ -160,7 +160,7 @@ public class Patterns : MOTMasterScript
         p.Pulse(patternStartBeforeQ, (int)Parameters["SlowingChirpStartTime"] + (int)Parameters["SlowingChirpDuration"] + 200, (int)Parameters["MagtrapDuration"] + 21000, "bXSlowingShutter");
 
         // Optical Pumping
-        p.DownPulse(OPStart, 0, (int)Parameters["OpticalPumpingDuration"], "QCLShutter");
+        p.DownPulse(OPStart, 0, (int)Parameters["OpticalPumpingDuration"], "BXOpticalPumpingSwitch");
 
         p.Pulse(0, lambdaCoolingStart - 1600, (int)Parameters["MagtrapDuration"] + (int)Parameters["OpticalPumpingDuration"] + (int)Parameters["BiasFieldSettle"], "MOT1Shutter");
         p.Pulse(0, lambdaCoolingStart - 600, (int)Parameters["MagtrapDuration"] - 950 + (int)Parameters["OpticalPumpingDuration"] + (int)Parameters["BiasFieldSettle"], "MOT2Shutter");

@@ -225,6 +225,8 @@ namespace WavemeterLock
         private void scaleUp_click(object sender, EventArgs e)
         {
             if (scale > 1) scale *= 0.25;
+            // With no points (e.g. just after Reset graph) leave the axis alone; the next point sets it with the new scale.
+            if (errorScatterGraph.Series[0].Points.Count == 0) return;
             UpdateRenderedObject<Chart>(errorScatterGraph, (Chart obj) => { obj.ChartAreas[0].AxisX.Minimum = Math.Max(obj.Series[0].Points.Last().XValue - scale, scale); });
             UpdateRenderedObject<Chart>(errorScatterGraph, (Chart obj) => { obj.ChartAreas[0].AxisX.Maximum = Math.Max(obj.Series[0].Points.Last().XValue, scale); });
             //errorPlot.XAxis.Range = new NationalInstruments.UI.Range(0, scale);
@@ -233,6 +235,7 @@ namespace WavemeterLock
         private void scaleDown_click(object sender, EventArgs e)
         {
             if (scale < 1000) scale *= 4;
+            if (errorScatterGraph.Series[0].Points.Count == 0) return;
             UpdateRenderedObject<Chart>(errorScatterGraph, (Chart obj) => { obj.ChartAreas[0].AxisX.Minimum = Math.Max(obj.Series[0].Points.Last().XValue - scale, scale); });
             UpdateRenderedObject<Chart>(errorScatterGraph, (Chart obj) => { obj.ChartAreas[0].AxisX.Maximum = Math.Max(obj.Series[0].Points.Last().XValue, scale); });
             //errorPlot.XAxis.Range = new NationalInstruments.UI.Range(0, scale);
@@ -254,10 +257,16 @@ namespace WavemeterLock
             {
                 return; // Skip WLM error codes and non-finite values to prevent chart overflow
             }
-            UpdateRenderedObject<Chart>(errorScatterGraph, (Chart obj) => { obj.Series[0].Points.AddXY(lockCount, error); });
-            UpdateRenderedObject<Chart>(errorScatterGraph, (Chart obj) => { if(obj.Series[0].Points.Count > maxpoints) obj.Series[0].Points.RemoveAt(0); });
-            UpdateRenderedObject<Chart>(errorScatterGraph, (Chart obj) => { obj.ChartAreas[0].AxisX.Minimum = Math.Max(lockCount - scale, 0); });
-            UpdateRenderedObject<Chart>(errorScatterGraph, (Chart obj) => { obj.ChartAreas[0].AxisX.Maximum = Math.Max(lockCount, scale); });
+            // One Invoke, so the chart cannot repaint between setting Minimum and Maximum.
+            // With separate Invokes, a jump in lockCount larger than scale left Minimum > Maximum
+            // for a moment, and a paint then threw "minimum value of the axis is greater than...".
+            UpdateRenderedObject<Chart>(errorScatterGraph, (Chart obj) =>
+            {
+                obj.Series[0].Points.AddXY(lockCount, error);
+                if (obj.Series[0].Points.Count > maxpoints) obj.Series[0].Points.RemoveAt(0);
+                obj.ChartAreas[0].AxisX.Maximum = Math.Max(lockCount, scale);
+                obj.ChartAreas[0].AxisX.Minimum = Math.Max(lockCount - scale, 0);
+            });
             //UIHelper.appendPointToScatterGraph(errorScatterGraph, errorPlot, lockCount, error);
         }
 
