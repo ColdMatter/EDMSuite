@@ -162,7 +162,7 @@ public class Patterns : MOTMasterScript
 
         //  SETUP //
         // Optical pumping
-        p.AddEdge("QCLShutter", 0, true);
+        p.AddEdge("BXOpticalPumpingSwitch", 0, true);
 
         // Time of flight PMT trigger
         p.Pulse(patternStartBeforeQ, 2000, 10, "tofTrigger");
@@ -194,7 +194,7 @@ public class Patterns : MOTMasterScript
         //p.AddEdge("MOT3Shutter", MagtrapEnd - 1000, false);
 
         // Optical pumping
-        p.DownPulse(OPStart, 0, (int)Parameters["OpticalPumpingDuration"], "QCLShutter");
+        p.DownPulse(OPStart, 0, (int)Parameters["OpticalPumpingDuration"], "BXOpticalPumpingSwitch");
 
         return p;
     }

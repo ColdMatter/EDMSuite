@@ -211,6 +211,8 @@ public class Patterns : MOTMasterScript
     public override PatternBuilder32 GetDigitalPattern()
     {
         PatternBuilder32 p = new PatternBuilder32();
+        // Optical pumping
+        p.AddEdge("BXOpticalPumpingSwitch", 0, true);
         int patternStartBeforeQ = (int)Parameters["TCLBlockStart"];
         int CompressRampDownStartTime = (int)Parameters["CompressRampDownStartTime"] + patternStartBeforeQ;
         int CompressRampDownEndTime = CompressRampDownStartTime + (int)Parameters["CompressRampDownDuration"];

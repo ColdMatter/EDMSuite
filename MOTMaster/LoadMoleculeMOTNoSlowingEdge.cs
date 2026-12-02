@@ -28,11 +28,11 @@ namespace MOTMaster.SnippetLibrary
             p.Pulse(patternStartBeforeQ, -(int)parameters["FlashToQ"], (int)parameters["QSwitchPulseDuration"], "flashLamp"); //trigger the flashlamp
             p.Pulse((int)parameters["TCLBlockStart"], 0, 10, "aoPatternTrigger");  //THIS TRIGGERS THE ANALOG PATTERN. The analog pattern will start at the same time as the Q-switch is fired.
             // Fire the Q-switch unless a script explicitly sets fireQSwitch = false (absent => fire, the old behaviour)
-            object fireQSwitch;
-            if (!parameters.TryGetValue("fireQSwitch", out fireQSwitch) || (bool)fireQSwitch)
+            if ((int)parameters["fireQSwitch"] == 1)
             {
-                p.Pulse(patternStartBeforeQ, 0, (int)parameters["QSwitchPulseDuration"], "qSwitch"); //trigger the Q switch
+                p.Pulse(patternStartBeforeQ, 0, (int)parameters["QSwitchPulseDuration"], "qSwitch"); //trigger the Q switch}
             }
+            
             p.Pulse(patternStartBeforeQ, -(int)parameters["HeliumShutterToQ"], (int)parameters["HeliumShutterDuration"], "rbPushBeam");// controlls the helium shutter
         }
 

@@ -6,6 +6,7 @@ using System.Collections.Generic;
 
 using DAQ.Pattern;
 using DAQ.Analog;
+using System.Threading;
 
 // This script is supposed to be the basic script for loading a molecule MOT.
 // Note that times are all in units of the clock periods of the two pattern generator boards (at present, both are 10us).
@@ -16,12 +17,12 @@ public class Patterns : MOTMasterScript
     {
         Parameters = new Dictionary<string, object>();
         LoadGlobalParameters();
-        Parameters["PatternLength"] = 365000 + 30000 + 30000; // +30000 for tweezer lambda hold / blue MOT 2 / background stages
+        Parameters["PatternLength"] = 365000 + 30000;
         Parameters["YagPreFire"] = 45000;
 
 
         Parameters["ThorCamExposure"] = 250;
-        Parameters["OrcaExposure"] = 2000;
+        Parameters["OrcaExposure"] = 4000;
 
         // Shim Coils
         Parameters["xShimLoadCurrent"] = -3.20;
@@ -33,10 +34,6 @@ public class Patterns : MOTMasterScript
         // Mag Trap
         Parameters["MagTrapField"] = 1.42;
 
-        // Slowing Chirp, 5W ALS laser
-        Parameters["SlowingChirpStartTime"] = 300;//360; //400;// 380;
-        Parameters["SlowingChirpDuration"] = 1250;////1400;//1160; //1160
-
         // Timings
         Parameters["FreeExpTime"] = 1;
         Parameters["OpticalPumpingDuration"] = 100;
@@ -46,44 +43,61 @@ public class Patterns : MOTMasterScript
         Parameters["LambdaCooling2Duration"] = 300;
         Parameters["MagTrapField"] = 1.6;
 
+        // Hyperbolic blue-MOT field ramp - CaF chamber blue MOT ONLY (the tweezer-chamber blue MOT keeps its
+        // linear ramp over BlueMOTRampDuration). B(t) = B0 / (1 - a*B0*t), i.e. 1/B falls linearly in time at
+        // rate a (t in 10 us clock ticks). Coils step to B0 = BlueMOTInitialField at the start of the ramp, then
+        // ramp hyperbolically until they reach BlueMOTField. Scan B0 and a; BlueMOTHyperbolicRampDuration is NOT
+        // an input - it is recalculated every shot as (1/B0 - 1/BlueMOTField)/a, and everything after the CaF
+        // blue-MOT ramp (blue MOT hold, lambda cooling 2, magtrap, transport, tweezer chamber) moves with it.
+        // B0 must be non-zero and the same sign as BlueMOTField; a must have that sign too (a > 0 for positive fields).
+        Parameters["BlueMOTInitialField"] = 0.1;
+        Parameters["BlueMOTHyperbolicRampSpeed"] = 0.002; // "a"; 0.0016 with B0 = 0.142, BlueMOTField = 1.42 gives ~40 ms
+
         Parameters["HandoverDur"] = 10000;  // can I scan this?
         Parameters["MoveDuration"] = 154000; //done
 
         Parameters["tMagTrapField"] = 1.0; //done
         Parameters["tMagtrapDuration"] = 1; // done
         Parameters["tDropDuration"] = 1; //done
-        Parameters["tImageExpo"] = 2000;
 
-        Parameters["tBlueMOTDuration"] = 5000;
-        Parameters["tBlueMOTField"] = 0.48; //0.48 Rb = 30G/cm
+        Parameters["tBlueMOTDuration"] = 1000;
+        Parameters["tBlueMOTField"] = 0.75; //0.48 Rb = 30G/cm
 
         Parameters["tCoilOffDur"] = 1; //done
+        /*
+        Parameters["tBlueMOTShimXccValue"] = 1.07; // 8.8 // 10.0
+        Parameters["tBlueMOTShimYccValue"] = 0.0; // 3.8 // 3.29
+        Parameters["tBlueMOTShimZccValue"] = -0.47; // 0.3 // 0.52
+        */
+        Parameters["tBlueMOTShimXccValue"] = 5.0; // 8.8 // 10.0
+        Parameters["tBlueMOTShimYccValue"] = 3.5; // 3.8 // 3.29
+        Parameters["tBlueMOTShimZccValue"] = -1.55; // 0.3 // 0.52
 
-        Parameters["tMolassesShimXccValue"] = 0.0; // 8.8 // 10.0
-        Parameters["tMolassesShimYccValue"] = 0.0; // 3.8 // 3.29
-        Parameters["tMolassesShimZccValue"] = 0.0; // 0.3 // 0.52
-        Parameters["TransportEnable"] = 1;
+        Parameters["tMolassesShimXccValue"] = 3.0; // 8.8 // 10.0
+        Parameters["tMolassesShimYccValue"] = 3.8; // 3.8 // 3.29
+        Parameters["tMolassesShimZccValue"] = 0.3; // 0.3 // 0.52
 
-        // Tweezer chamber: blue MOT -> lambda molasses hold -> blue MOT 2 -> background
-        // Images on tMOTCamTrig: (1) end of blue MOT 1, (2) end of blue MOT 2, (3) background
-        Parameters["tLambdaHoldDuration"] = 1000;  // lambda molasses hold between the two blue MOTs
-        Parameters["tBlueMOT2Duration"] = 5000;    // blue MOT 2 time at full field (after BlueMOTRampDuration); image 2 is its last tImageExpo
-        Parameters["tBackgroundDelay"] = 10000;    // light off after blue MOT 2, molecules fall away before background image
+        Parameters["tLambdaLoadingDuration"] = 4000;
+        Parameters["tFreeFallDuration"] = 10000;
+        Parameters["tImageExpo"] = 4000;
+        Parameters["tTweezerDropDuration"] = 3500;
 
-        Parameters["tLambdaShimXccValue"] = 3.0;   // shims during lambda hold (blue MOT shims are tMolassesShim*Value above)
-        Parameters["tLambdaShimYccValue"] = 3.8;
-        Parameters["tLambdaShimZccValue"] = 0.3;
+        Parameters["fireQSwitch"] = 1;
+
+        Parameters["tLambdaF1minus"] = 96.28;
+        Parameters["tLambdaF1plus"] = 170.00;
     }
 
     public override Dictionary<string, List<List<double>>> GetDDSPattern()
     {
+        SetBlueMOTHyperbolicRampDuration();
         Dictionary<string, List<List<double>>> p = new Dictionary<string, List<List<double>>>();
 
         int CompressRampDownStartTime = (int)Parameters["CompressRampDownStartTime"];
         int CompressRampDownEndTime = CompressRampDownStartTime + (int)Parameters["CompressRampDownDuration"];
         int lambdaCoolingStart = CompressRampDownEndTime + (int)Parameters["CompressRampDownHoldDuration"];
         int BlueMOTRampStart = lambdaCoolingStart + (int)Parameters["LambdaCoolingDuration"];
-        int BlueMOTRampEnd = BlueMOTRampStart + (int)Parameters["BlueMOTRampDuration"];
+        int BlueMOTRampEnd = BlueMOTRampStart + (int)Parameters["BlueMOTHyperbolicRampDuration"];
         int BlueMOTEnd = BlueMOTRampEnd + (int)Parameters["BlueMOTDuration"];
         int lambdaCooling2end = BlueMOTEnd + (int)Parameters["LambdaCooling2Duration"];
         int OPStart = lambdaCooling2end + 100;
@@ -95,15 +109,13 @@ public class Patterns : MOTMasterScript
         int tMagtrapStart = tHandover1Start + (int)Parameters["HandoverDur"];
         int tCoilsOff = tMagtrapStart + (int)Parameters["tMagtrapDuration"];
         int tBlueMOTRampStart = tCoilsOff + (int)Parameters["tCoilOffDur"];
-        int tBlueMOTRampEndImage = tBlueMOTRampStart + (int)Parameters["BlueMOTRampDuration"];
-        int tBlueMOTEnd = tBlueMOTRampEndImage + (int)Parameters["tBlueMOTDuration"];
-        // Lambda hold -> blue MOT 2 -> background
-        int tLambdaStart = tBlueMOTEnd;
-        int tBlueMOT2RampStart = tLambdaStart + (int)Parameters["tLambdaHoldDuration"];
-        int tBlueMOT2RampEnd = tBlueMOT2RampStart + (int)Parameters["BlueMOTRampDuration"];
-        int tBlueMOT2End = tBlueMOT2RampEnd + (int)Parameters["tBlueMOT2Duration"];
-        int tBackgroundImage = tBlueMOT2End + (int)Parameters["tBackgroundDelay"];
-        int Move2Start = tBackgroundImage + (int)Parameters["tImageExpo"] + 10000;
+        int tBlueMOTRampEnd = tBlueMOTRampStart + (int)Parameters["BlueMOTRampDuration"];
+        int tLambdaLoadingStart = tBlueMOTRampEnd + (int)Parameters["tBlueMOTDuration"];
+        int tFreeFallStart = tLambdaLoadingStart + (int)Parameters["tLambdaLoadingDuration"];
+        int tTweezerImage = tFreeFallStart + (int)Parameters["tFreeFallDuration"];
+        int tTweezerDrop = tTweezerImage + (int)Parameters["tImageExpo"];
+        int tTweezerBackground = tTweezerDrop + (int)Parameters["tTweezerDropDuration"];
+        int Move2Start = tTweezerBackground + (int)Parameters["tImageExpo"] + 10000;
 
 
         addDDSPattern(p, "MOT", 0,
@@ -139,21 +151,17 @@ public class Patterns : MOTMasterScript
             (double)Parameters["FreqCVB1"], (double)Parameters["FreqCVB2"], (double)Parameters["FreqCVB3"], (double)Parameters["FreqCVB4"],
             (double)Parameters["BMOTAmpDDS1"], (double)Parameters["BMOTAmpDDS2"], (double)Parameters["BMOTAmpDDS3"], (double)Parameters["BMOTAmpDDS4"]);
 
-        addDDSPattern(p, "tLambdaHold", tLambdaStart,
-            (double)Parameters["LambdaF1minus"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["LambdaF1plus"],
+        addDDSPattern(p, "tLambdaCooling", tLambdaLoadingStart,
+            (double)Parameters["tLambdaF1minus"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaF1plus"],
             (double)Parameters["Lambda1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["Lambda2Amp"]);
 
-        addDDSPattern(p, "tBlueMOT2", tBlueMOT2RampStart,
-            (double)Parameters["FreqCVB1"], (double)Parameters["FreqCVB2"], (double)Parameters["FreqCVB3"], (double)Parameters["FreqCVB4"],
-            (double)Parameters["BMOTAmpDDS1"], (double)Parameters["BMOTAmpDDS2"], (double)Parameters["BMOTAmpDDS3"], (double)Parameters["BMOTAmpDDS4"]);
-
-        addDDSPattern(p, "tDrop", tBlueMOT2End,
+        addDDSPattern(p, "tFreeFall", tFreeFallStart,
             (double)Parameters["ResonanceDDS1"], (double)Parameters["ResonanceDDS2"], (double)Parameters["ResonanceDDS3"], (double)Parameters["ResonanceDDS4"],
             (double)Parameters["LightoffDDS1"], (double)Parameters["LightoffDDS1"], (double)Parameters["LightoffDDS1"], (double)Parameters["LightoffDDS1"]);
 
-        addDDSPattern(p, "tBackground", tBackgroundImage,
-            (double)Parameters["FreqCVB1"], (double)Parameters["FreqCVB2"], (double)Parameters["FreqCVB3"], (double)Parameters["FreqCVB4"],
-            (double)Parameters["BMOTAmpDDS1"], (double)Parameters["BMOTAmpDDS2"], (double)Parameters["BMOTAmpDDS3"], (double)Parameters["BMOTAmpDDS4"]);
+        addDDSPattern(p, "tImage", tTweezerImage,
+            (double)Parameters["tLambdaF1minus"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaF1plus"],
+            (double)Parameters["Lambda1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["Lambda2Amp"]);
 
         return p;
     }
@@ -202,13 +210,14 @@ public class Patterns : MOTMasterScript
 
     public override PatternBuilder32 GetDigitalPattern()
     {
+        SetBlueMOTHyperbolicRampDuration();
         PatternBuilder32 p = new PatternBuilder32();
         int patternStartBeforeQ = (int)Parameters["TCLBlockStart"];
         int CompressRampDownStartTime = (int)Parameters["CompressRampDownStartTime"] + patternStartBeforeQ;
         int CompressRampDownEndTime = CompressRampDownStartTime + (int)Parameters["CompressRampDownDuration"];
         int lambdaCoolingStart = CompressRampDownEndTime + (int)Parameters["CompressRampDownHoldDuration"];
         int BlueMOTRampStart = lambdaCoolingStart + (int)Parameters["LambdaCoolingDuration"];
-        int BlueMOTRampEnd = BlueMOTRampStart + (int)Parameters["BlueMOTRampDuration"];
+        int BlueMOTRampEnd = BlueMOTRampStart + (int)Parameters["BlueMOTHyperbolicRampDuration"];
         int BlueMOTEnd = BlueMOTRampEnd + (int)Parameters["BlueMOTDuration"];
         int lambdaCooling2end = BlueMOTEnd + (int)Parameters["LambdaCooling2Duration"];
         int OPStart = lambdaCooling2end + 100;
@@ -220,34 +229,39 @@ public class Patterns : MOTMasterScript
         int tMagtrapStart = tHandover1Start + (int)Parameters["HandoverDur"];
         int tCoilsOff = tMagtrapStart + (int)Parameters["tMagtrapDuration"];
         int tBlueMOTRampStart = tCoilsOff + (int)Parameters["tCoilOffDur"];
-        int tBlueMOTRampEndImage = tBlueMOTRampStart + (int)Parameters["BlueMOTRampDuration"];
-        int tBlueMOTEnd = tBlueMOTRampEndImage + (int)Parameters["tBlueMOTDuration"];
-        // Lambda hold -> blue MOT 2 -> background
-        int tLambdaStart = tBlueMOTEnd;
-        int tBlueMOT2RampStart = tLambdaStart + (int)Parameters["tLambdaHoldDuration"];
-        int tBlueMOT2RampEnd = tBlueMOT2RampStart + (int)Parameters["BlueMOTRampDuration"];
-        int tBlueMOT2End = tBlueMOT2RampEnd + (int)Parameters["tBlueMOT2Duration"];
-        int tBackgroundImage = tBlueMOT2End + (int)Parameters["tBackgroundDelay"];
-        int Move2Start = tBackgroundImage + (int)Parameters["tImageExpo"] + 10000;
+        int tBlueMOTRampEnd = tBlueMOTRampStart + (int)Parameters["BlueMOTRampDuration"];
+        int tLambdaLoadingStart = tBlueMOTRampEnd + (int)Parameters["tBlueMOTDuration"];
+        int tFreeFallStart = tLambdaLoadingStart + (int)Parameters["tLambdaLoadingDuration"];
+        int tTweezerImage = tFreeFallStart + (int)Parameters["tFreeFallDuration"];
+        int tTweezerDrop = tTweezerImage + (int)Parameters["tImageExpo"];
+        int tTweezerBackground = tTweezerDrop + (int)Parameters["tTweezerDropDuration"];
+        int Move2Start = tTweezerBackground + (int)Parameters["tImageExpo"] + 10000;
 
         p.Pulse(0, 0, 100, "tScopeTest"); //Needed to sync digital boards
 
         //  SETUP //
         // Optical pumping
-        p.AddEdge("QCLShutter", 0, true);
+        p.AddEdge("BXOpticalPumpingSwitch", 0, true);
 
         // Time of flight PMT trigger
         p.Pulse(patternStartBeforeQ, 2000, 10, "tofTrigger");
 
         // CAMERA //
-        p.Pulse(0, BlueMOTEnd - 1000, 1000, "cameraTrigger"); //camera trigger for first frame
-        //p.Pulse(BlueMOTEnd2 - (int)Parameters["BlueMOTDuration"], 0, (int)Parameters["BlueMOTDuration"]/2, "cameraTrigger"); //Tweezer camera trig
-        //p.Pulse(background, 0, (int)Parameters["BlueMOTDuration"]/2, "cameraTrigger"); //Tweezer camera trig
+        p.Pulse(patternStartBeforeQ, (int)Parameters["Frame0Trigger"], (int)Parameters["Frame0TriggerDuration"], "cameraTrigger"); //camera trigger for first frame
+        //p.Pulse(0, BlueMOTEnd - (int)Parameters["ThorCamExposure"], (int)Parameters["ThorCamExposure"], "cameraTrigger"); //camera trigger for first frame thorcam
 
-        p.Pulse(0, tBlueMOTEnd - 2000, 2000, "tMOTCamTrig");
-        p.Pulse(0, tBlueMOT2End - (int)Parameters["tImageExpo"], (int)Parameters["tImageExpo"], "tMOTCamTrig"); // image 2: end of blue MOT 2
-        p.Pulse(0, tBackgroundImage, (int)Parameters["tImageExpo"], "tMOTCamTrig");                             // image 3: background
-        //p.Pulse(0, tBlueMOTRampEndImage, (int)Parameters["tBlueMOTDuration"], "tHamCamTrig");
+        p.Pulse(0, tLambdaLoadingStart - (int)Parameters["OrcaExposure"], (int)Parameters["OrcaExposure"], "tMOTCamTrig");
+        //p.Pulse(0, tLambdaLoadingStart - (int)Parameters["OrcaExposure"], (int)Parameters["OrcaExposure"], "tHamCamTrig");
+
+        //p.Pulse(0, tLambdaLoadingStart - (int)Parameters["tBlueMOTDuration"], (int)Parameters["tBlueMOTDuration"], "tHamCamTrig");
+        
+        p.Pulse(0, tLambdaLoadingStart, (int)Parameters["tLambdaLoadingDuration"], "tHamCamTrig"); // Initial image
+
+        p.AddEdge("tTweezerSwitch", tTweezerDrop, true); // Turn OFF tweezer light 
+        p.AddEdge("tTweezerSwitch", tTweezerBackground, false); // Turn ON tweezer light
+
+        p.Pulse(0, tTweezerBackground, (int)Parameters["tLambdaLoadingDuration"], "tHamCamTrig"); // Background image
+
         // preset load
         MOTMasterScriptSnippet lm = new LoadMoleculeMOTNoSlowingEdge(p, Parameters);
         p.Pulse(patternStartBeforeQ, 0, (int)Parameters["QSwitchPulseDuration"], "DDS_Analog_Trg");  // DDS trigger
@@ -265,45 +279,42 @@ public class Patterns : MOTMasterScript
         p.AddEdge("MOT2Shutter", lambdaCooling2end, true);
         p.AddEdge("MOT3Shutter", lambdaCooling2end, true);
 
-        p.AddEdge("MOT1Shutter", tBlueMOTRampEndImage + (int)Parameters["BlueMOTDuration"] + 2000, false);
-        p.AddEdge("MOT2Shutter", tBlueMOTRampEndImage + (int)Parameters["BlueMOTDuration"] + 2000, false);
-        p.AddEdge("MOT3Shutter", tBlueMOTRampEndImage + (int)Parameters["BlueMOTDuration"] + 2000, false);
+        p.AddEdge("MOT1Shutter", tBlueMOTRampEnd + (int)Parameters["BlueMOTDuration"] + 2000, false);
+        p.AddEdge("MOT2Shutter", tBlueMOTRampEnd + (int)Parameters["BlueMOTDuration"] + 2000, false);
+        p.AddEdge("MOT3Shutter", tBlueMOTRampEnd + (int)Parameters["BlueMOTDuration"] + 2000, false);
 
         // Tweezer Chamber CaF Light Shutter
-        p.AddEdge("TweezerChamberMOTShutter", tBlueMOTRampEndImage - 20000, true); //Shutter CaF light to tweezer chamber - OPEN
+        p.AddEdge("TweezerChamberMOTShutter", tBlueMOTRampEnd - 20000, true); //Shutter CaF light to tweezer chamber - OPEN
         p.AddEdge("TweezerChamberMOTShutter", Move2Start, false);
 
         // Optical pumping
-        p.DownPulse(OPStart, 0, (int)Parameters["OpticalPumpingDuration"], "QCLShutter");
+        p.DownPulse(OPStart, 0, (int)Parameters["OpticalPumpingDuration"], "BXOpticalPumpingSwitch");
 
         // Transport
-        if ((int)Parameters["TransportEnable"]==1)
-        {
-            p.AddEdge("transportTrack", 0, true);
-            p.AddEdge("transportTrack", Move1Start, false);
-            p.AddEdge("transportTrack", Move2Start, true);
-
-        }
+        p.AddEdge("transportTrack", 0, true);
+        p.AddEdge("transportTrack", Move1Start, false);
+        p.AddEdge("transportTrack", Move2Start, true);
 
         // YaG Compensating Shots
         //p.Pulse(patternStartBeforeQ, (int)Parameters["PatternLength"] - (int)Parameters["YagPreFire1"] - (int)Parameters["FlashToQ"], (int)Parameters["QSwitchPulseDuration"], "flashLamp");
         //p.Pulse(patternStartBeforeQ, (int)Parameters["PatternLength"] - (int)Parameters["YagPreFire1"], (int)Parameters["QSwitchPulseDuration"], "qSwitch");
 
-        // p.Pulse(patternStartBeforeQ, (int)Parameters["PatternLength"] - (int)Parameters["YagPreFire"] - (int)Parameters["FlashToQ"], (int)Parameters["QSwitchPulseDuration"], "flashLamp");
-        // p.Pulse(patternStartBeforeQ, (int)Parameters["PatternLength"] - (int)Parameters["YagPreFire"], (int)Parameters["QSwitchPulseDuration"], "qSwitch");
+        //p.Pulse(patternStartBeforeQ, (int)Parameters["PatternLength"] - (int)Parameters["YagPreFire"] - (int)Parameters["FlashToQ"], (int)Parameters["QSwitchPulseDuration"], "flashLamp");
+        //p.Pulse(patternStartBeforeQ, (int)Parameters["PatternLength"] - (int)Parameters["YagPreFire"], (int)Parameters["QSwitchPulseDuration"], "qSwitch");
 
         return p;
     }
 
     public override AnalogPatternBuilder GetAnalogPattern()
     {
+        SetBlueMOTHyperbolicRampDuration();
         AnalogPatternBuilder p = new AnalogPatternBuilder((int)Parameters["PatternLength"]);
 
         int CompressRampDownStartTime = (int)Parameters["CompressRampDownStartTime"];
         int CompressRampDownEndTime = CompressRampDownStartTime + (int)Parameters["CompressRampDownDuration"];
         int lambdaCoolingStart = CompressRampDownEndTime + (int)Parameters["CompressRampDownHoldDuration"];
         int BlueMOTRampStart = lambdaCoolingStart + (int)Parameters["LambdaCoolingDuration"];
-        int BlueMOTRampEnd = BlueMOTRampStart + (int)Parameters["BlueMOTRampDuration"];
+        int BlueMOTRampEnd = BlueMOTRampStart + (int)Parameters["BlueMOTHyperbolicRampDuration"];
         int BlueMOTEnd = BlueMOTRampEnd + (int)Parameters["BlueMOTDuration"];
         int lambdaCooling2end = BlueMOTEnd + (int)Parameters["LambdaCooling2Duration"];
         int OPStart = lambdaCooling2end + 100;
@@ -315,15 +326,13 @@ public class Patterns : MOTMasterScript
         int tMagtrapStart = tHandover1Start + (int)Parameters["HandoverDur"];
         int tCoilsOff = tMagtrapStart + (int)Parameters["tMagtrapDuration"];
         int tBlueMOTRampStart = tCoilsOff + (int)Parameters["tCoilOffDur"];
-        int tBlueMOTRampEndImage = tBlueMOTRampStart + (int)Parameters["BlueMOTRampDuration"];
-        int tBlueMOTEnd = tBlueMOTRampEndImage + (int)Parameters["tBlueMOTDuration"];
-        // Lambda hold -> blue MOT 2 -> background
-        int tLambdaStart = tBlueMOTEnd;
-        int tBlueMOT2RampStart = tLambdaStart + (int)Parameters["tLambdaHoldDuration"];
-        int tBlueMOT2RampEnd = tBlueMOT2RampStart + (int)Parameters["BlueMOTRampDuration"];
-        int tBlueMOT2End = tBlueMOT2RampEnd + (int)Parameters["tBlueMOT2Duration"];
-        int tBackgroundImage = tBlueMOT2End + (int)Parameters["tBackgroundDelay"];
-        int Move2Start = tBackgroundImage + (int)Parameters["tImageExpo"] + 10000;
+        int tBlueMOTRampEnd = tBlueMOTRampStart + (int)Parameters["BlueMOTRampDuration"];
+        int tLambdaLoadingStart = tBlueMOTRampEnd + (int)Parameters["tBlueMOTDuration"];
+        int tFreeFallStart = tLambdaLoadingStart + (int)Parameters["tLambdaLoadingDuration"];
+        int tTweezerImage = tFreeFallStart + (int)Parameters["tFreeFallDuration"];
+        int tTweezerDrop = tTweezerImage + (int)Parameters["tImageExpo"];
+        int tTweezerBackground = tTweezerDrop + (int)Parameters["tTweezerDropDuration"];
+        int Move2Start = tTweezerBackground + (int)Parameters["tImageExpo"] + 10000;
 
         MOTMasterScriptSnippet lm = new LoadMoleculeMOTNoSlowingEdge(p, Parameters);
 
@@ -353,17 +362,13 @@ public class Patterns : MOTMasterScript
         p.AddAnalogValue("zShimCoilCurrent", 0, (double)Parameters["zShimLoadCurrent"]);
 
         // Shim Fields Tweezer chamber
-        p.AddAnalogValue("tShimXcc", 0, (double)Parameters["tMolassesShimXccValue"]); // Molasses shim coils X
-        p.AddAnalogValue("tShimYcc", 0, (double)Parameters["tMolassesShimYccValue"]); // Molasses shim coils Y
-        p.AddAnalogValue("tShimZcc", 0, (double)Parameters["tMolassesShimZccValue"]); // Molasses shim coils Z
+        p.AddAnalogValue("tShimXcc", 0, (double)Parameters["tBlueMOTShimXccValue"]); // Molasses shim coils X
+        p.AddAnalogValue("tShimYcc", 0, (double)Parameters["tBlueMOTShimYccValue"]); // Molasses shim coils Y
+        p.AddAnalogValue("tShimZcc", 0, (double)Parameters["tBlueMOTShimZccValue"]); // Molasses shim coils Z
 
-        // Lambda hold shims, then back to blue MOT shims for blue MOT 2
-        p.AddAnalogValue("tShimXcc", tLambdaStart, (double)Parameters["tLambdaShimXccValue"]);
-        p.AddAnalogValue("tShimYcc", tLambdaStart, (double)Parameters["tLambdaShimYccValue"]);
-        p.AddAnalogValue("tShimZcc", tLambdaStart, (double)Parameters["tLambdaShimZccValue"]);
-        p.AddAnalogValue("tShimXcc", tBlueMOT2RampStart, (double)Parameters["tMolassesShimXccValue"]);
-        p.AddAnalogValue("tShimYcc", tBlueMOT2RampStart, (double)Parameters["tMolassesShimYccValue"]);
-        p.AddAnalogValue("tShimZcc", tBlueMOT2RampStart, (double)Parameters["tMolassesShimZccValue"]);
+        p.AddAnalogValue("tShimXcc", tLambdaLoadingStart, (double)Parameters["tMolassesShimXccValue"]); // Molasses shim coils X
+        p.AddAnalogValue("tShimYcc", tLambdaLoadingStart, (double)Parameters["tMolassesShimYccValue"]); // Molasses shim coils Y
+        p.AddAnalogValue("tShimZcc", tLambdaLoadingStart, (double)Parameters["tMolassesShimZccValue"]); // Molasses shim coils Z
 
         // Slowing
         p.AddAnalogValue("BXAOM1att", 0, (double)Parameters["BXAOM1att"]);
@@ -383,16 +388,16 @@ public class Patterns : MOTMasterScript
 
         //Tweezer RSD
         p.AddAnalogValue("tMOTccSwitch", 0, 0.0); // MOT coils switch-on (RSD)
-        p.AddAnalogValue("tMOTccSwitch", tBlueMOTEnd, (double)Parameters["tMOTccSwitch"]); // MOT coils switch-off (RSD)
-        p.AddAnalogValue("tMOTccSwitch", tBlueMOT2RampStart, 0.0);                          // MOT coils switch-on (RSD) - blue MOT 2
-        p.AddAnalogValue("tMOTccSwitch", tBlueMOT2End, (double)Parameters["tMOTccSwitch"]); // MOT coils switch-off (RSD) - drop before background
+        p.AddAnalogValue("tMOTccSwitch", tLambdaLoadingStart, (double)Parameters["tMOTccSwitch"]); // MOT coils switch-off (RSD)
 
         // MOT -> Compression -> Blue MOT -> Magtrap
         p.AddAnalogValue("MOTCoilsCurrent", 0, (double)Parameters["MOTCoilsCurrentValue"]);                                                                         // ON  - MOT
         p.AddAnalogValue("transferCoils", 0, -0.1);
         p.AddLinearRamp("MOTCoilsCurrent", CompressRampDownStartTime, (int)Parameters["CompressRampDownDuration"], (double)Parameters["MOTCoilsCompressionValue"]); // Ramp up -MOT Compress
         p.AddAnalogValue("MOTCoilsCurrent", lambdaCoolingStart, (double)Parameters["MOTCoilsOffValue"]);                                                            // OFF - lambda molasses
-        p.AddLinearRamp("MOTCoilsCurrent", BlueMOTRampStart, (int)Parameters["BlueMOTRampDuration"], (double)Parameters["BlueMOTField"]);                           // Ramp up - Blue MOT
+        AddHyperbolicRamp(p, "MOTCoilsCurrent", BlueMOTRampStart, (int)Parameters["BlueMOTHyperbolicRampDuration"],                                                 // Hyperbolic ramp up - Blue MOT (CaF chamber only)
+            Convert.ToDouble(Parameters["BlueMOTInitialField"]), Convert.ToDouble(Parameters["BlueMOTField"]),
+            Convert.ToDouble(Parameters["BlueMOTHyperbolicRampSpeed"]));
         p.AddAnalogValue("MOTCoilsCurrent", BlueMOTEnd, (double)Parameters["MOTCoilsOffValue"]);                                                                    // OFF - lambda molasses 2
         p.AddAnalogValue("MOTCoilsCurrent", Magtrap1Start, (double)Parameters["MagTrapField"]);                                                                      // ON  - magtrap
 
@@ -409,13 +414,50 @@ public class Patterns : MOTMasterScript
 
         // Ramp into blue mot in tweezer chamber
         p.AddLinearRamp("tMOTcc", tBlueMOTRampStart, (int)Parameters["BlueMOTRampDuration"], (double)Parameters["tBlueMOTField"]);
-        p.AddAnalogValue("tMOTcc", tBlueMOTEnd, 0.0);
-
-        // Lambda hold (coils off, above), then ramp back into blue MOT 2, then off for background
-        p.AddLinearRamp("tMOTcc", tBlueMOT2RampStart, (int)Parameters["BlueMOTRampDuration"], (double)Parameters["tBlueMOTField"]);
-        p.AddAnalogValue("tMOTcc", tBlueMOT2End, 0.0);
+        p.AddAnalogValue("tMOTcc", tLambdaLoadingStart, 0.0);
 
         return p;
+    }
+
+    // Sets BlueMOTHyperbolicRampDuration (CaF chamber blue MOT only) from the hyperbolic ramp parameters. Called at
+    // the top of every Get*Pattern, because MOTMaster applies scan values (EditDictionary) after the constructor and
+    // before GetSequence. The ramp reaches BlueMOTField at T = (1/B0 - 1/Bf)/a ticks; the duration is ceil(T) + 1 so
+    // the last hyperbolic sample is strictly before T (no overshoot) and the final tick is exactly Bf.
+    // BlueMOTRampDuration is left alone - the tweezer-chamber blue MOT still uses it.
+    private void SetBlueMOTHyperbolicRampDuration()
+    {
+        double b0 = Convert.ToDouble(Parameters["BlueMOTInitialField"]);
+        double bf = Convert.ToDouble(Parameters["BlueMOTField"]);
+        double a = Convert.ToDouble(Parameters["BlueMOTHyperbolicRampSpeed"]);
+
+        if (b0 == 0.0 || bf == 0.0 || Math.Sign(b0) != Math.Sign(bf))
+            throw new ArgumentException("Hyperbolic blue-MOT ramp needs BlueMOTInitialField and BlueMOTField non-zero and of the same sign (got "
+                + b0 + " -> " + bf + ").");
+        if (a == 0.0 || Math.Sign(a) != Math.Sign(bf))
+            throw new ArgumentException("BlueMOTHyperbolicRampSpeed (a = " + a + ") must be non-zero and the same sign as the fields.");
+
+        double t = (1.0 / b0 - 1.0 / bf) / a;
+        if (t < 0.0)
+            throw new ArgumentException("With a = " + a + " the ramp moves away from BlueMOTField (" + b0 + " -> " + bf
+                + ") and never reaches it. Check the sign of BlueMOTHyperbolicRampSpeed.");
+        if (t > (int)Parameters["PatternLength"])
+            throw new ArgumentException("Hyperbolic blue-MOT ramp would take " + Math.Round(t) + " ticks (B0 = " + b0 + ", a = " + a
+                + "), longer than PatternLength (" + Parameters["PatternLength"] + ").");
+
+        Parameters["BlueMOTHyperbolicRampDuration"] = (int)Math.Ceiling(t) + 1;
+    }
+
+    // Hyperbolic ramp B(t) = B0 / (1 - a*B0*t), sampled every clock tick from startTime, with the last
+    // sample (startTime + steps - 1) set exactly to finalValue. Inputs are checked in SetBlueMOTHyperbolicRampDuration:
+    // with B0, Bf and a all the same sign the ramp is monotonic and stops before the pole at t = 1/(a*B0).
+    private void AddHyperbolicRamp(AnalogPatternBuilder p, string channel, int startTime, int steps,
+        double initialValue, double finalValue, double a)
+    {
+        for (int i = 0; i < steps - 1; i++)
+        {
+            p.AddAnalogValue(channel, startTime + i, initialValue / (1.0 - a * initialValue * i));
+        }
+        p.AddAnalogValue(channel, startTime + steps - 1, finalValue);
     }
 
 }

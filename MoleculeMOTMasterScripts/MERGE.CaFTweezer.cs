@@ -64,7 +64,7 @@ public class Patterns : MOTMasterScript
         Parameters["tDropDuration"] = 1; //done
 
         Parameters["tBlueMOTDuration"] = 4000;
-        Parameters["tBlueMOTField"] = 0.7; //0.48 Rb = 30G/cm
+        Parameters["tBlueMOTField"] = 0.75; //0.48 Rb = 30G/cm
 
         Parameters["tCoilOffDur"] = 1; //done
         /*
@@ -72,11 +72,10 @@ public class Patterns : MOTMasterScript
         Parameters["tBlueMOTShimYccValue"] = 0.0; // 3.8 // 3.29
         Parameters["tBlueMOTShimZccValue"] = -0.47; // 0.3 // 0.52
         */
-        Parameters["tBlueMOTShimXccValue"] = 10.0; // 8.8 // 10.0
-        Parameters["tBlueMOTShimYccValue"] = 0.0; // 3.8 // 3.29
-        Parameters["tBlueMOTShimZccValue"] = -1.13; // 0.3 // 0.52
+        Parameters["tBlueMOTShimXccValue"] = 5.7; // 8.8 // 10.0
+        Parameters["tBlueMOTShimYccValue"] = -3.2; // 3.8 // 3.29
+        Parameters["tBlueMOTShimZccValue"] = -1.54; // 0.3 // 0.52
 
-        // This makes the temperature 50uK
         Parameters["tMolassesShimXccValue"] = 3.0; // 8.8 // 10.0
         Parameters["tMolassesShimYccValue"] = 3.8; // 3.8 // 3.29
         Parameters["tMolassesShimZccValue"] = 0.3; // 0.3 // 0.52
@@ -236,7 +235,7 @@ public class Patterns : MOTMasterScript
 
         //  SETUP //
         // Optical pumping
-        p.AddEdge("QCLShutter", 0, true);
+        p.AddEdge("BXOpticalPumpingSwitch", 0, true);
 
         // Time of flight PMT trigger
         p.Pulse(patternStartBeforeQ, 2000, 10, "tofTrigger");
@@ -245,11 +244,11 @@ public class Patterns : MOTMasterScript
         p.Pulse(0, BlueMOTEnd - (int)Parameters["ThorCamExposure"], (int)Parameters["ThorCamExposure"], "cameraTrigger"); //camera trigger for first frame thorcam
 
         p.Pulse(0, tLambdaLoadingStart - (int)Parameters["OrcaExposure"], (int)Parameters["OrcaExposure"], "tMOTCamTrig");
-        p.Pulse(0, tLambdaLoadingStart - (int)Parameters["OrcaExposure"], (int)Parameters["OrcaExposure"], "tHamCamTrig");
+        //p.Pulse(0, tLambdaLoadingStart - (int)Parameters["OrcaExposure"], (int)Parameters["OrcaExposure"], "tHamCamTrig");
 
-        //p.Pulse(0, tTweezerImage, (int)Parameters["OrcaExposure"], "tHamCamTrig");
+        p.Pulse(0, tLambdaLoadingStart - (int)Parameters["tBlueMOTDuration"], (int)Parameters["tBlueMOTDuration"], "tHamCamTrig");
         
-        //p.Pulse(0, tTweezerImage, (int)Parameters["tImageExpo"], "tHamCamTrig"); // EMCCD
+        //p.Pulse(0, tLambdaLoadingStart, (int)Parameters["tLambdaLoadingDuration"], "tHamCamTrig"); // EMCCD
 
 
         // preset load
@@ -278,7 +277,7 @@ public class Patterns : MOTMasterScript
         p.AddEdge("TweezerChamberMOTShutter", Move2Start, false);
 
         // Optical pumping
-        p.DownPulse(OPStart, 0, (int)Parameters["OpticalPumpingDuration"], "QCLShutter");
+        p.DownPulse(OPStart, 0, (int)Parameters["OpticalPumpingDuration"], "BXOpticalPumpingSwitch");
 
         // Transport
         p.AddEdge("transportTrack", 0, true);

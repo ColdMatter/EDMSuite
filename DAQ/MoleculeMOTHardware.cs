@@ -100,7 +100,7 @@ namespace DAQ.HAL
             AddDigitalOutputChannel("bXSlowingAOM", digitalPatternBoardAddress, 0, 2);
             AddDigitalOutputChannel("v0rfswitch1", digitalPatternBoardAddress, 0, 3);
             AddDigitalOutputChannel("v10SlowingAOM", digitalPatternBoardAddress, 0, 4);
-            AddDigitalOutputChannel("QCLShutter", digitalPatternBoardAddress2, 2, 2);
+            AddDigitalOutputChannel("BXOpticalPumpingSwitch", digitalPatternBoardAddress2, 2, 2);
             //AddDigitalOutputChannel("microwaveA", digitalPatternBoardAddress, 0, 5);
             AddDigitalOutputChannel("microwaveB", digitalPatternBoardAddress, 0, 6);
             AddDigitalOutputChannel("cameraTrigger", digitalPatternBoardAddress, 0, 7);

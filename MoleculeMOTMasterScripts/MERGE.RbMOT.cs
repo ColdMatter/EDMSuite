@@ -27,13 +27,13 @@ public class Patterns : MOTMasterScript
 
         // MOT coils
         Parameters["tMOTccValue"] = 0.48; //0.48
-        Parameters["tcMOTccValue"] = 1.8;
+        Parameters["tcMOTccValue"] = 0.0;
         Parameters["tMOTccSwitch"] = 5.5;
 
         // Shim Coils Default
-        Parameters["tMOTShimXccValue"] = -10.0; // 8.8; //8.8; //  0.0
+        Parameters["tMOTShimXccValue"] = 1.07; // 8.8; //8.8; //  0.0
         Parameters["tMOTShimYccValue"] = 0.0; // 3.8;//3.8; // -2.0
-        Parameters["tMOTShimZccValue"] = -2.5; // 0.3; //0.3; // -0.85
+        Parameters["tMOTShimZccValue"] = -0.47; // 0.3; //0.3; // -0.85
 
         // Shim Coils Molasses
         Parameters["tMolassesShimXccValue"] = 10.0000; // 8.8 // 10.0
@@ -85,8 +85,8 @@ public class Patterns : MOTMasterScript
 
         // Timing
         Parameters["tMOTLoadingStart"] = 10;
-        Parameters["tMOTLoadingDuration"] = 20000;
-        Parameters["tMOTCompressionDuration"] = 10000;
+        Parameters["tMOTLoadingDuration"] = 30000;
+        Parameters["tMOTCompressionDuration"] = 1;
         Parameters["tMolassesDuration"] = 10000;
         Parameters["tDelay1"] = 1000;
         Parameters["tDelay2"] = 800;
@@ -115,7 +115,7 @@ public class Patterns : MOTMasterScript
         p.Pulse(0, 0, 100, "tScopeTest"); //Needed to sync digital boards
         p.Pulse(0, 0, 10, "aoPatternTrigger");  //THIS TRIGGERS THE ANALOG PATTERN. The analog pattern will start at the same time as the Q-switch is fired.
 
-        p.AddEdge("QCLShutter", 0, true);
+        p.AddEdge("BXOpticalPumpingSwitch", 0, true);
 
         // Analog Board trigger
         p.Pulse(0, 0, 10, "aoTrigger");

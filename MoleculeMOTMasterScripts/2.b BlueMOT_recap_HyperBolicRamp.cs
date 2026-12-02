@@ -122,7 +122,7 @@ public class Patterns : MOTMasterScript
         // an input here - it is recalculated every shot as (1/B0 - 1/BlueMOTField)/a, and everything after
         // the ramp (blue MOT hold, recapture, camera triggers) moves with it.
         // B0 must be non-zero and the same sign as BlueMOTField; a must have that sign too (a > 0 for positive fields).
-        Parameters["BlueMOTInitialField"] = 0.01;
+        Parameters["BlueMOTInitialField"] = 0.1;
         Parameters["BlueMOTHyperbolicRampSpeed"] = 0.002; // "a"; 0.0016 with the fields above gives ~40 ms
 
         // END OF PATTERN //
@@ -217,6 +217,8 @@ public class Patterns : MOTMasterScript
     {
         SetBlueMOTRampDuration();
         PatternBuilder32 p = new PatternBuilder32();
+        // Optical pumping
+        p.AddEdge("BXOpticalPumpingSwitch", 0, true);
         int patternStartBeforeQ = (int)Parameters["TCLBlockStart"];
         int CompressRampDownStartTime = (int)Parameters["CompressRampDownStartTime"] + patternStartBeforeQ;
         int CompressRampDownEndTime = CompressRampDownStartTime + (int)Parameters["CompressRampDownDuration"];
