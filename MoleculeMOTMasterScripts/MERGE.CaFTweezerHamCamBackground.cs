@@ -78,10 +78,10 @@ public class Patterns : MOTMasterScript
         Parameters["tMolassesShimZccValue"] = 0.3; // 0.3 // 0.52
 
         Parameters["tLambdaCoolingDuration"] = 300;
-        Parameters["tLambdaLoadingDuration"] = 2000;
+        Parameters["tLambdaLoadingDuration"] = 4000;
         Parameters["tFreeFallDuration"] = 10000;
-        Parameters["tImageExpo"] = 200;
-        Parameters["tTweezerDropDuration"] = 5000;
+        Parameters["tImageExpo"] = 4000;
+        Parameters["tTweezerDropDuration"] = 10000;
 
         Parameters["fireQSwitch"] = 1;
 
@@ -91,13 +91,15 @@ public class Patterns : MOTMasterScript
 
         Parameters["tLambdaLoadingF1minus"] = 97.28;
         Parameters["tLambdaLoadingF1plus"] = 171.00;
-        Parameters["tLambdaLoadingGlobalOffset"] = -6.0;
+        //Parameters["tLambdaLoadingGlobalOffset"] = 0.0;
 
         Parameters["tLambdaImagingF1minus"] = 97.28;
         Parameters["tLambdaImagingF1plus"] = 171.00;
-        Parameters["tLambdaImagingGlobalOffset"] = -8.0;
+
+        Parameters["tLambdaLoadingImagingGlobalOffset"] = -4.0;
 
         Parameters["tTweezerSetVVA0"] = 0.0;
+        Parameters["tTweezerOffInFallOut"] = 0; // 1 = off, release the trap during fall out
     }
 
     public override Dictionary<string, List<List<double>>> GetDDSPattern()
@@ -165,27 +167,27 @@ public class Patterns : MOTMasterScript
             (double)Parameters["BMOTAmpDDS1"], (double)Parameters["BMOTAmpDDS2"], (double)Parameters["BMOTAmpDDS3"], (double)Parameters["BMOTAmpDDS4"]);
 
         addDDSPattern(p, "tLambdaCool", tLambdaCoolingStart,
-            (double)Parameters["tLambdaCoolingF1minus"] + (double)Parameters["tLambdaCoolingGlobalOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaCoolingF1plus"] + (double)Parameters["tLambdaCoolingGlobalOffset"],
+            (double)Parameters["tLambdaCoolingF1minus"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaCoolingF1plus"],
             (double)Parameters["Lambda1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["Lambda2Amp"]);
 
         addDDSPattern(p, "tLambdaLoad", tLambdaLoadingStart,
-            (double)Parameters["tLambdaLoadingF1minus"] + (double)Parameters["tLambdaLoadingGlobalOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaLoadingF1plus"] + (double)Parameters["tLambdaLoadingGlobalOffset"],
+            (double)Parameters["tLambdaLoadingF1minus"] + (double)Parameters["tLambdaLoadingImagingGlobalOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaLoadingF1plus"] + (double)Parameters["tLambdaLoadingImagingGlobalOffset"],
             (double)Parameters["Lambda1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["Lambda2Amp"]);
 
         addDDSPattern(p, "tFreeFall", tFreeFallStart,
-            (double)Parameters["tLambdaImagingF1minus"] + (double)Parameters["tLambdaLoadingGlobalOffset"], (double)Parameters["FreqCVB2"], (double)Parameters["FreqCVB3"], (double)Parameters["tLambdaImagingF1plus"] + (double)Parameters["tLambdaImagingGlobalOffset"],
+            (double)Parameters["tLambdaImagingF1minus"] + (double)Parameters["tLambdaLoadingImagingGlobalOffset"], (double)Parameters["FreqCVB2"], (double)Parameters["FreqCVB3"], (double)Parameters["tLambdaImagingF1plus"] + (double)Parameters["tLambdaLoadingImagingGlobalOffset"],
             (double)Parameters["LightoffDDS1"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["LightoffDDS1"]);
 
         addDDSPattern(p, "tImage", tTweezerImage,
-            (double)Parameters["tLambdaImagingF1minus"] + (double)Parameters["tLambdaImagingGlobalOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaImagingF1plus"] + (double)Parameters["tLambdaImagingGlobalOffset"],
+            (double)Parameters["tLambdaImagingF1minus"] + (double)Parameters["tLambdaLoadingImagingGlobalOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaImagingF1plus"] + (double)Parameters["tLambdaLoadingImagingGlobalOffset"],
             (double)Parameters["Lambda1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["Lambda2Amp"]);
         
         addDDSPattern(p, "tTweezerDrop", tTweezerDrop,
-            (double)Parameters["tLambdaImagingF1minus"] + (double)Parameters["tLambdaLoadingGlobalOffset"], (double)Parameters["FreqCVB2"], (double)Parameters["FreqCVB3"], (double)Parameters["tLambdaImagingF1plus"] + (double)Parameters["tLambdaImagingGlobalOffset"],
+            (double)Parameters["tLambdaImagingF1minus"] + (double)Parameters["tLambdaLoadingImagingGlobalOffset"], (double)Parameters["FreqCVB2"], (double)Parameters["FreqCVB3"], (double)Parameters["tLambdaImagingF1plus"] + (double)Parameters["tLambdaLoadingImagingGlobalOffset"],
             (double)Parameters["LightoffDDS1"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["LightoffDDS1"]);
 
         addDDSPattern(p, "tTweezerBackground", tTweezerBackground,
-            (double)Parameters["tLambdaImagingF1minus"] + (double)Parameters["tLambdaImagingGlobalOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaImagingF1plus"] + (double)Parameters["tLambdaImagingGlobalOffset"],
+            (double)Parameters["tLambdaImagingF1minus"] + (double)Parameters["tLambdaLoadingImagingGlobalOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaImagingF1plus"] + (double)Parameters["tLambdaLoadingImagingGlobalOffset"],
             (double)Parameters["Lambda1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["Lambda2Amp"]);
         
         return p;
@@ -282,13 +284,19 @@ public class Patterns : MOTMasterScript
         p.Pulse(0, tLambdaLoadingStart - (int)Parameters["OrcaExposure"], (int)Parameters["OrcaExposure"], "tMOTCamTrig");
 
         // Tweezer camera control
-        //p.Pulse(0, tLambdaLoadingStart, (int)Parameters["tImageExpo"], "tHamCamTrig"); // Loading image
+        p.Pulse(0, tLambdaLoadingStart, (int)Parameters["tImageExpo"], "tHamCamTrig"); // Loading image
         p.Pulse(0, tTweezerImage, (int)Parameters["tImageExpo"], "tHamCamTrig"); // Loaded image
-        p.Pulse(0, tTweezerBackground, (int)Parameters["tImageExpo"], "tHamCamTrig"); // Background image
+        p.Pulse(0, tTweezerBackground + 1000, (int)Parameters["tImageExpo"], "tHamCamTrig"); // Background image
 
         // Tweezer control
         p.AddEdge("tTweezerSwitch", tHandover1Start, true); // Turn OFF tweezer light at start
         p.AddEdge("tTweezerSwitch", tLambdaLoadingStart, false); // Turn ON tweezer light for loading
+        if ((int)Parameters["tTweezerOffInFallOut"] == 1)
+        {
+            p.AddEdge("tTweezerSwitch", tFreeFallStart, true); // release
+
+            p.AddEdge("tTweezerSwitch", tTweezerImage - 10, false); // back on for imaging frame
+        }
         p.AddEdge("tTweezerSwitch", tTweezerDrop, true); // Turn OFF tweezer light to drop 
         p.AddEdge("tTweezerSwitch", tTweezerBackground, false); // Turn ON tweezer light for background
         
