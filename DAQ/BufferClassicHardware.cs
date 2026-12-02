@@ -280,7 +280,7 @@ namespace DAQ.HAL
             Instruments.Add("green", new HP8657ASynth("GPIB0::7::INSTR"));
             Instruments.Add("targetStepperControl", new StepperMotorController("ASRL4::INSTR"));
             Instruments.Add("bCurrentSource", new TwinleafCSB("ASRL13::INSTR"));
-
+            Instruments.Add("Novatech2channels", new Novatech426ASynth("ASRL14::INSTR"));
 
             // TCL, we can now put many cavities in a single instance of TCL (thanks to Luke)
             // multiple cavities share a single ramp (BaseRamp analog input) + trigger
@@ -305,7 +305,7 @@ namespace DAQ.HAL
             tclConfig.Cavities[VISCavity].AddDefaultGain("v1laser", 0.2);
             tclConfig.Cavities[VISCavity].AddFSRCalibration("v1laser", 3.84);
             tclConfig.Cavities[VISCavity].AddSlaveLaser("probelaser", "VISp2_probelaser");
-            tclConfig.Cavities[VISCavity].AddDefaultGain("probelaser", -0.2);
+            tclConfig.Cavities[VISCavity].AddDefaultGain("probelaser", -0.4);
             tclConfig.Cavities[VISCavity].AddFSRCalibration("probelaser", 3.84);
             tclConfig.Cavities[VISCavity].AddSlaveLaser("v0laser", "VISp3_v0laser");
             tclConfig.Cavities[VISCavity].AddDefaultGain("v0laser", 0.2);
@@ -348,10 +348,13 @@ namespace DAQ.HAL
 
             //Wavemeter lock config
             WavemeterLockConfig wmlConfig = new WavemeterLockConfig("Default");
-            wmlConfig.AddSlaveLaser("UltracoldProbeLaser", "probelaser", 1);//Laser name, analog channel, wavemeter channel
+
+            wmlConfig.AddSlaveLaser("STIRAPSeed", "STIRAP", 1);//Laser name, analog channel, wavemeter channel
+            wmlConfig.AddLaserConfiguration("STIRAPSeed", 271.4106, -200, -100); //("YourLaserName", SetFrequencyInTHz, PGain, IGain)
+            wmlConfig.AddSlaveLaser("UltracoldProbeLaser", "probelaser", 3);//Laser name, analog channel, wavemeter channel
             wmlConfig.AddLaserConfiguration("UltracoldProbeLaser", 542.809124, 3000, 1600); //("YourLaserName", SetFrequencyInTHz, PGain, IGain)
-            wmlConfig.AddSlaveLaser("STIRAPSeed", "STIRAP", 7);//Laser name, analog channel, wavemeter channel
-            wmlConfig.AddLaserConfiguration("STIRAPSeed", 271.4106, 3000, 1600); //("YourLaserName", SetFrequencyInTHz, PGain, IGain)
+            wmlConfig.AddSlaveLaser("Q0seed", "Q0", 2);
+            wmlConfig.AddLaserConfiguration("Q0seed", 542.81152,-200, -100); //("YourLaserName", SetFrequencyInTHz, PGain, IGain)
             Info.Add("Default", wmlConfig);
 
 

@@ -56,7 +56,7 @@ colors = prop_cycle.by_key()['color']
 #datadrive=str(os.environ["Onedrive"]+"\\Desktop\\Lattice EDM\\data")
 datadrive = EDM.get_datadrive()  # set per device in data_locations.json
 month = "Oct 2026"
-date = "15"
+date = "21"
 #blockdrive=datadrive+"\\BlockData\\"
 #
 drive = os.path.join(datadrive, month, date, "")# + subfolder
@@ -68,7 +68,7 @@ print("Matching files: ", [os.path.basename(f) for f in files])
 
 #%% Selection
 #sele = ["001", "005", "006", "007", "008", "009", "010", "011", "014", "016"]
-sele = ["001", "002", "003", "004"] # leave empty, sele = [], to load all matching files
+sele = ["003", "004", "005", "006", "009"] # leave empty, sele = [], to load all matching files
 #%%
 LoadPasses = True
 
@@ -141,6 +141,7 @@ for i in range(0, len(fileLabels)):  #for i in range(0, len(files)):
     Scan = Data[fileLabels[i]]
     print('For file ' + re.split(r'[\\]', fileLabels[i])[-1])   #files[i]
     Settings = EDM.GetScanSettings(Scan)
+    
     fig, fit_results, ScanParams, Ratio = EDM.DurationRunSingle(Scan, fileLabels[i],\
                                             SigStart, SigEnd, BkgStart, BkgEnd,\
                                             plotFit=True)

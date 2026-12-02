@@ -24,6 +24,8 @@ namespace UEDMHardwareControl
         public ControlWindow()
         {
             InitializeComponent();
+            comboBoxNovatechChannel.SelectedIndex = 0;
+            MakePDStatusLightsRound();
         }
 
         private void WindowLoaded(object sender, EventArgs e)
@@ -96,6 +98,17 @@ namespace UEDMHardwareControl
         private void SetTextHelper(System.Windows.Forms.TextBox box, string text)
         {
             box.Text = text;
+        }
+
+        // Thread-safe colour setter for the photodiode status lights. BeginInvoke so a background
+        // polling thread never blocks on the UI thread (avoids deadlock when the window closes).
+        public void SetControlBackColor(Control control, Color color)
+        {
+            if (control.IsDisposed || !control.IsHandleCreated) return;
+            if (control.InvokeRequired)
+                control.BeginInvoke(new Action(() => control.BackColor = color));
+            else
+                control.BackColor = color;
         }
 
         public void SetRichTextBox(RichTextBox box, string text)
@@ -335,6 +348,16 @@ namespace UEDMHardwareControl
         private void SetCheckBoxHelper(CheckBox checkBox, bool checkedStatus)
         {
             checkBox.Checked = checkedStatus;
+        }
+
+        public string GetTextBoxText(System.Windows.Forms.TextBox box)
+        {
+            return (string)box.Invoke(new GetTextBoxTextDelegate(GetTextBoxTextHelper), new object[] { box });
+        }
+        private delegate string GetTextBoxTextDelegate(System.Windows.Forms.TextBox box);
+        private string GetTextBoxTextHelper(System.Windows.Forms.TextBox box)
+        {
+            return box.Text;
         }
 
         public bool GetCheckBoxCheckedStatus(CheckBox checkBox)
@@ -1673,6 +1696,11 @@ namespace UEDMHardwareControl
             controller.SaveParametersWithDialog();
         }
 
+        private void btQueryStirapRFFrequency_Click(object sender, EventArgs e)
+        {
+            controller.DisplayGreenSynthLastSettings();
+        }
+
         private void btUpdateStirapRFFrequency_Click(object sender, EventArgs e)
         {
             controller.EnableGreenSynth(true);
@@ -1698,6 +1726,21 @@ namespace UEDMHardwareControl
         private void cbStirapRFOn_CheckedChanged(object sender, EventArgs e)
         {
             controller.EnableGreenSynth(cbStirapRFOn.Checked);
+        }
+
+        private void btUpdateNovatech_Click(object sender, EventArgs e)
+        {
+            controller.UpdateNovatechUsingUIInput();
+        }
+
+        private void btQueryNovatech_Click(object sender, EventArgs e)
+        {
+            controller.QueryNovatech();
+        }
+
+        private void comboBoxNovatechChannel_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (controller != null) controller.DisplayNovatechChannelSettings();
         }
 
         private void cbCHBTrigger_CheckedChanged(object sender, EventArgs e)
@@ -1790,6 +1833,11 @@ namespace UEDMHardwareControl
             controller.StepTargetForTime();
         }
 
+        private void TargetMoveNowButton_Click(object sender, EventArgs e)
+        {
+            controller.MoveTarget();
+        }
+
         // Shirley adds on 22/05/2025 for CCD controlling event handlers
 
         private void QueryTemperature_Click(object sender, EventArgs e)
@@ -1842,14 +1890,12 @@ namespace UEDMHardwareControl
             double exposureA = -1;
             double exposureB = -1;
 
-            // Case 1: CCD A connected => user input CCD A, CCD B auto calculated
+            // Each connected CCD gets the exposure typed in its own box (CCD B default 4.87 ms), sent as-is.
             if (checkboxTCPCCDA.Checked)
             {
                 if (double.TryParse(tbCCDAExposure.Text, out double expA))
                 {
                     exposureA = expA;
-                    // CCD B exposure depends on CCD A formula
-                    exposureB = (1.11 * expA + 0.000033 * 1000.0);
                 }
                 else
                 {
@@ -1857,8 +1903,7 @@ namespace UEDMHardwareControl
                     return;
                 }
             }
-            // Case 2: Only CCD B connected => user input CCD B directly
-            else if (checkboxTCPCCDB.Checked)
+            if (checkboxTCPCCDB.Checked)
             {
                 if (double.TryParse(tbCCDBExposure.Text, out double expB))
                 {
@@ -2070,10 +2115,9 @@ namespace UEDMHardwareControl
         {
             MessageBox.Show(
                 "Exposure Time Note:\n\n" +
-                "In burst trigger mode, CCD B's exposure time is calculated automatically as:\n" +
-                "    t_B = 1.11 × t_A + 0.11 × t_dead\n\n" +
-                "Where t_dead = 0.3 ms.\n\n" +
-                "Please only enter the exposure time for CCD A in milliseconds.",
+                "Enter the exposure time for each CCD in milliseconds; each camera is set to exactly the value in its box.\n\n" +
+                "Burst-mode defaults: CCD A 4.32 ms, CCD B 4.87 ms (changed 09/11/2026 from the old\n" +
+                "t_B = 1.11 × t_A + 0.11 × t_dead formula, t_dead = 0.3 ms).",
                 "CCD Exposure Time Info",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information
@@ -2170,20 +2214,100 @@ namespace UEDMHardwareControl
             controller.UpdatePDVMonitorUI();
         }
 
-        private void PDConvertToMwCheckBox_CheckedChanged(object sender, EventArgs e)
+        // ---- Photodiode monitor: gain labels, power column, calibration, thresholds and status lights ----
+
+        public System.Windows.Forms.Label[] PDGainLabels => new System.Windows.Forms.Label[] {
+            PD1GainLabel, PD2GainLabel, PD3GainLabel, PD4GainLabel, PD5GainLabel, PD6GainLabel, PD7GainLabel, PD8GainLabel };
+        // "Monitored Laser" column of the PD monitor tab, PD1..PD8 (names are set in the designer).
+        public System.Windows.Forms.Label[] PDLaserNameLabels => new System.Windows.Forms.Label[] {
+            label56, label55, label54, label53, label52, label51, label50, label49 };
+        public System.Windows.Forms.TextBox[] PDVoltageTextBoxes => new System.Windows.Forms.TextBox[] {
+            PD1MonitorTextBox, PD2MonitorTextBox, PD3MonitorTextBox, PD4MonitorTextBox,
+            PD5MonitorTextBox, PD6MonitorTextBox, PD7MonitorTextBox, PD8MonitorTextBox };
+        public System.Windows.Forms.TextBox[] PDPowerTextBoxes => new System.Windows.Forms.TextBox[] {
+            PD1PowerTextBox, PD2PowerTextBox, PD3PowerTextBox, PD4PowerTextBox,
+            PD5PowerTextBox, PD6PowerTextBox, PD7PowerTextBox, PD8PowerTextBox };
+        public System.Windows.Forms.TextBox[] PDThresholdTextBoxes => new System.Windows.Forms.TextBox[] {
+            PD1ThresholdTextBox, PD2ThresholdTextBox, PD3ThresholdTextBox, PD4ThresholdTextBox,
+            PD5ThresholdTextBox, PD6ThresholdTextBox, PD7ThresholdTextBox, PD8ThresholdTextBox };
+        public System.Windows.Forms.TextBox[] PDCalATextBoxes => new System.Windows.Forms.TextBox[] {
+            PD1CalATextBox, PD2CalATextBox, PD3CalATextBox, PD4CalATextBox,
+            PD5CalATextBox, PD6CalATextBox, PD7CalATextBox, PD8CalATextBox };
+        public System.Windows.Forms.TextBox[] PDCalBTextBoxes => new System.Windows.Forms.TextBox[] {
+            PD1CalBTextBox, PD2CalBTextBox, PD3CalBTextBox, PD4CalBTextBox,
+            PD5CalBTextBox, PD6CalBTextBox, PD7CalBTextBox, PD8CalBTextBox };
+        public System.Windows.Forms.Panel[] PDStatusLights => new System.Windows.Forms.Panel[] {
+            PD1StatusLight, PD2StatusLight, PD3StatusLight, PD4StatusLight,
+            PD5StatusLight, PD6StatusLight, PD7StatusLight, PD8StatusLight };
+
+        private void MakePDStatusLightsRound()
         {
-            bool displayAsPower = PDConvertToMwCheckBox.Checked;
-
-            labelPDValue.Text = displayAsPower
-                ? "Power (mW)"
-                : "Voltage (V)";
-
-            controller.UpdatePDVMonitorUI();
+            foreach (var light in PDStatusLights.Concat(new[] { PDAllStatusLight }))
+            {
+                var path = new System.Drawing.Drawing2D.GraphicsPath();
+                path.AddEllipse(0, 0, light.Width, light.Height);
+                light.Region = new Region(path);
+            }
         }
 
-        private void PDGainComboBox_SelectedIndexChanged(object sender, EventArgs e)
+        // Empty box -> NaN (meaning "not set"); returns false only for text that isn't a number
+        private static bool TryParseOptionalDouble(string text, out double value)
         {
-            controller.UpdatePDVMonitorUI();
+            value = double.NaN;
+            if (string.IsNullOrWhiteSpace(text)) return true;
+            return double.TryParse(text.Trim(), System.Globalization.NumberStyles.Float,
+                                   System.Globalization.CultureInfo.InvariantCulture, out value);
+        }
+
+        private static readonly Color InvalidEntryColor = Color.MistyRose;
+
+        // True while the controller fills the boxes with the defaults at start-up, so the TextChanged
+        // handlers don't push half-filled values (e.g. a set but b still blank) back into the calibration.
+        public bool PDSuppressTextEvents = false;
+
+        // Shared by all eight "Cal. a" and "Cal. b" boxes
+        private void PDCalTextBoxes_Changed(int ch)
+        {
+            if (PDSuppressTextEvents) return;
+            bool aOk = TryParseOptionalDouble(PDCalATextBoxes[ch].Text, out double a);
+            bool bOk = TryParseOptionalDouble(PDCalBTextBoxes[ch].Text, out double b);
+            PDCalATextBoxes[ch].BackColor = aOk ? SystemColors.Window : InvalidEntryColor;
+            PDCalBTextBoxes[ch].BackColor = bOk ? SystemColors.Window : InvalidEntryColor;
+
+            if (controller == null || !aOk || !bOk) return;
+            if (double.IsNaN(b) && !double.IsNaN(a)) b = 0; // a given with b left blank means b = 0
+            controller.SetPDCalibration(ch, a, b);
+            controller.RefreshPDDisplayFromLatest();
+        }
+
+        private void PDCalTextBox_TextChanged(object sender, EventArgs e)
+        {
+            int ch = Array.IndexOf(PDCalATextBoxes, sender);
+            if (ch < 0) ch = Array.IndexOf(PDCalBTextBoxes, sender);
+            if (ch >= 0) PDCalTextBoxes_Changed(ch);
+        }
+
+        private void PDThresholdTextBox_TextChanged(object sender, EventArgs e)
+        {
+            if (PDSuppressTextEvents) return;
+            int ch = Array.IndexOf(PDThresholdTextBoxes, sender);
+            if (ch < 0) return;
+
+            bool ok = TryParseOptionalDouble(PDThresholdTextBoxes[ch].Text, out double threshold);
+            PDThresholdTextBoxes[ch].BackColor = ok ? SystemColors.Window : InvalidEntryColor;
+
+            if (controller == null || !ok) return;
+            controller.SetPDThreshold(ch, threshold);
+            controller.RefreshPDDisplayFromLatest();
+        }
+
+        private void PDLiveUpdateCheckBox_CheckedChanged(object sender, EventArgs e)
+        {
+            if (controller == null) return;
+            if (PDLiveUpdateCheckBox.Checked)
+                controller.StartPDLiveMonitor();
+            else
+                controller.StopPDLiveMonitor();
         }
 
         private void PDLogDirectoryBrowseButton_Click(object sender, EventArgs e)
@@ -2198,5 +2322,9 @@ namespace UEDMHardwareControl
             }
         }
 
+        private void labelPDStatus_Click(object sender, EventArgs e)
+        {
+
+        }
     }
 }

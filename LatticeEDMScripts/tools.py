@@ -268,6 +268,11 @@ def MovingAverage(window_size, data):
     
     return np.array(final_list)
 
+def MovingAverageRows(MA, X):
+    """Same output as tools.MovingAverage, applied to every row of X."""
+    c = np.cumsum(np.insert(X, 0, 0, axis=-1), axis=-1)
+    return (c[..., MA:] - c[..., :-MA])/MA
+
 def flattenList(xss):
     return [x for xs in xss for x in xs]
 
