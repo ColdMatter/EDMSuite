@@ -77,16 +77,27 @@ public class Patterns : MOTMasterScript
         Parameters["tMolassesShimYccValue"] = 3.8; // 3.8 // 3.29
         Parameters["tMolassesShimZccValue"] = 0.3; // 0.3 // 0.52
 
-        Parameters["tLambdaLoadingDuration"] = 4000;
+        Parameters["tLambdaCoolingDuration"] = 300;
+        Parameters["tLambdaLoadingDuration"] = 2000;
         Parameters["tFreeFallDuration"] = 10000;
-        Parameters["tImageExpo"] = 4000;
-        Parameters["tTweezerDropDuration"] = 3500;
+        Parameters["tImageExpo"] = 200;
+        Parameters["tTweezerDropDuration"] = 5000;
 
         Parameters["fireQSwitch"] = 1;
 
-        Parameters["tLambdaMolassesGlobalDetuningOffset"] = -2.0;
-        Parameters["tLambdaF1minus"] = 97.28;
-        Parameters["tLambdaF1plus"] = 171.00;
+        Parameters["tLambdaCoolingF1minus"] = 97.28;
+        Parameters["tLambdaCoolingF1plus"] = 171.00;
+        Parameters["tLambdaCoolingGlobalOffset"] = 0.0;
+
+        Parameters["tLambdaLoadingF1minus"] = 97.28;
+        Parameters["tLambdaLoadingF1plus"] = 171.00;
+        Parameters["tLambdaLoadingGlobalOffset"] = -6.0;
+
+        Parameters["tLambdaImagingF1minus"] = 97.28;
+        Parameters["tLambdaImagingF1plus"] = 171.00;
+        Parameters["tLambdaImagingGlobalOffset"] = -8.0;
+
+        Parameters["tTweezerSetVVA0"] = 0.0;
     }
 
     public override Dictionary<string, List<List<double>>> GetDDSPattern()
@@ -111,7 +122,8 @@ public class Patterns : MOTMasterScript
         int tCoilsOff = tMagtrapStart + (int)Parameters["tMagtrapDuration"];
         int tBlueMOTRampStart = tCoilsOff + (int)Parameters["tCoilOffDur"];
         int tBlueMOTRampEnd = tBlueMOTRampStart + (int)Parameters["BlueMOTRampDuration"];
-        int tLambdaLoadingStart = tBlueMOTRampEnd + (int)Parameters["tBlueMOTDuration"];
+        int tLambdaCoolingStart = tBlueMOTRampEnd + (int)Parameters["tBlueMOTDuration"];
+        int tLambdaLoadingStart = tLambdaCoolingStart + (int)Parameters["tLambdaCoolingDuration"];
         int tFreeFallStart = tLambdaLoadingStart + (int)Parameters["tLambdaLoadingDuration"];
         int tTweezerImage = tFreeFallStart + (int)Parameters["tFreeFallDuration"];
         int tTweezerDrop = tTweezerImage + (int)Parameters["tImageExpo"];
@@ -152,26 +164,30 @@ public class Patterns : MOTMasterScript
             (double)Parameters["FreqCVB1"], (double)Parameters["FreqCVB2"], (double)Parameters["FreqCVB3"], (double)Parameters["FreqCVB4"],
             (double)Parameters["BMOTAmpDDS1"], (double)Parameters["BMOTAmpDDS2"], (double)Parameters["BMOTAmpDDS3"], (double)Parameters["BMOTAmpDDS4"]);
 
+        addDDSPattern(p, "tLambdaCool", tLambdaCoolingStart,
+            (double)Parameters["tLambdaCoolingF1minus"] + (double)Parameters["tLambdaCoolingGlobalOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaCoolingF1plus"] + (double)Parameters["tLambdaCoolingGlobalOffset"],
+            (double)Parameters["Lambda1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["Lambda2Amp"]);
+
         addDDSPattern(p, "tLambdaLoad", tLambdaLoadingStart,
-            (double)Parameters["tLambdaF1minus"] + (double)Parameters["tLambdaMolassesGlobalDetuningOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaF1plus"] + (double)Parameters["tLambdaMolassesGlobalDetuningOffset"],
+            (double)Parameters["tLambdaLoadingF1minus"] + (double)Parameters["tLambdaLoadingGlobalOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaLoadingF1plus"] + (double)Parameters["tLambdaLoadingGlobalOffset"],
             (double)Parameters["Lambda1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["Lambda2Amp"]);
 
         addDDSPattern(p, "tFreeFall", tFreeFallStart,
-            (double)Parameters["ResonanceDDS1"], (double)Parameters["ResonanceDDS2"], (double)Parameters["ResonanceDDS3"], (double)Parameters["ResonanceDDS4"],
-            (double)Parameters["LightoffDDS1"], (double)Parameters["LightoffDDS1"], (double)Parameters["LightoffDDS1"], (double)Parameters["LightoffDDS1"]);
+            (double)Parameters["tLambdaImagingF1minus"] + (double)Parameters["tLambdaLoadingGlobalOffset"], (double)Parameters["FreqCVB2"], (double)Parameters["FreqCVB3"], (double)Parameters["tLambdaImagingF1plus"] + (double)Parameters["tLambdaImagingGlobalOffset"],
+            (double)Parameters["LightoffDDS1"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["LightoffDDS1"]);
 
         addDDSPattern(p, "tImage", tTweezerImage,
-            (double)Parameters["tLambdaF1minus"] + (double)Parameters["tLambdaMolassesGlobalDetuningOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaF1plus"] + (double)Parameters["tLambdaMolassesGlobalDetuningOffset"],
+            (double)Parameters["tLambdaImagingF1minus"] + (double)Parameters["tLambdaImagingGlobalOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaImagingF1plus"] + (double)Parameters["tLambdaImagingGlobalOffset"],
             (double)Parameters["Lambda1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["Lambda2Amp"]);
         
         addDDSPattern(p, "tTweezerDrop", tTweezerDrop,
-            (double)Parameters["ResonanceDDS1"], (double)Parameters["ResonanceDDS2"], (double)Parameters["ResonanceDDS3"], (double)Parameters["ResonanceDDS4"],
-            (double)Parameters["LightoffDDS1"], (double)Parameters["LightoffDDS1"], (double)Parameters["LightoffDDS1"], (double)Parameters["LightoffDDS1"]);
+            (double)Parameters["tLambdaImagingF1minus"] + (double)Parameters["tLambdaLoadingGlobalOffset"], (double)Parameters["FreqCVB2"], (double)Parameters["FreqCVB3"], (double)Parameters["tLambdaImagingF1plus"] + (double)Parameters["tLambdaImagingGlobalOffset"],
+            (double)Parameters["LightoffDDS1"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["LightoffDDS1"]);
 
         addDDSPattern(p, "tTweezerBackground", tTweezerBackground,
-            (double)Parameters["tLambdaF1minus"] + (double)Parameters["tLambdaMolassesGlobalDetuningOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaF1plus"] + (double)Parameters["tLambdaMolassesGlobalDetuningOffset"],
+            (double)Parameters["tLambdaImagingF1minus"] + (double)Parameters["tLambdaImagingGlobalOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaImagingF1plus"] + (double)Parameters["tLambdaImagingGlobalOffset"],
             (double)Parameters["Lambda1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["Lambda2Amp"]);
-
+        
         return p;
     }
 
@@ -239,7 +255,8 @@ public class Patterns : MOTMasterScript
         int tCoilsOff = tMagtrapStart + (int)Parameters["tMagtrapDuration"];
         int tBlueMOTRampStart = tCoilsOff + (int)Parameters["tCoilOffDur"];
         int tBlueMOTRampEnd = tBlueMOTRampStart + (int)Parameters["BlueMOTRampDuration"];
-        int tLambdaLoadingStart = tBlueMOTRampEnd + (int)Parameters["tBlueMOTDuration"];
+        int tLambdaCoolingStart = tBlueMOTRampEnd + (int)Parameters["tBlueMOTDuration"];
+        int tLambdaLoadingStart = tLambdaCoolingStart + (int)Parameters["tLambdaCoolingDuration"];
         int tFreeFallStart = tLambdaLoadingStart + (int)Parameters["tLambdaLoadingDuration"];
         int tTweezerImage = tFreeFallStart + (int)Parameters["tFreeFallDuration"];
         int tTweezerDrop = tTweezerImage + (int)Parameters["tImageExpo"];
@@ -249,6 +266,8 @@ public class Patterns : MOTMasterScript
         p.Pulse(0, 0, 100, "tScopeTest"); //Needed to sync digital boards
 
         //  SETUP //
+
+
         // Optical pumping
         p.AddEdge("BXOpticalPumpingSwitch", 0, true);
 
@@ -259,18 +278,20 @@ public class Patterns : MOTMasterScript
         p.Pulse(patternStartBeforeQ, (int)Parameters["Frame0Trigger"], (int)Parameters["Frame0TriggerDuration"], "cameraTrigger"); //camera trigger for first frame
         //p.Pulse(0, BlueMOTEnd - (int)Parameters["ThorCamExposure"], (int)Parameters["ThorCamExposure"], "cameraTrigger"); //camera trigger for first frame thorcam
 
+        // Tweezer chamber MOT camera control
         p.Pulse(0, tLambdaLoadingStart - (int)Parameters["OrcaExposure"], (int)Parameters["OrcaExposure"], "tMOTCamTrig");
-        //p.Pulse(0, tLambdaLoadingStart - (int)Parameters["OrcaExposure"], (int)Parameters["OrcaExposure"], "tHamCamTrig");
 
-        //p.Pulse(0, tLambdaLoadingStart - (int)Parameters["tBlueMOTDuration"], (int)Parameters["tBlueMOTDuration"], "tHamCamTrig");
+        // Tweezer camera control
+        //p.Pulse(0, tLambdaLoadingStart, (int)Parameters["tImageExpo"], "tHamCamTrig"); // Loading image
+        p.Pulse(0, tTweezerImage, (int)Parameters["tImageExpo"], "tHamCamTrig"); // Loaded image
+        p.Pulse(0, tTweezerBackground, (int)Parameters["tImageExpo"], "tHamCamTrig"); // Background image
+
+        // Tweezer control
+        p.AddEdge("tTweezerSwitch", tHandover1Start, true); // Turn OFF tweezer light at start
+        p.AddEdge("tTweezerSwitch", tLambdaLoadingStart, false); // Turn ON tweezer light for loading
+        p.AddEdge("tTweezerSwitch", tTweezerDrop, true); // Turn OFF tweezer light to drop 
+        p.AddEdge("tTweezerSwitch", tTweezerBackground, false); // Turn ON tweezer light for background
         
-        p.Pulse(0, tLambdaLoadingStart, (int)Parameters["tLambdaLoadingDuration"], "tHamCamTrig"); // Initial image
-
-        p.AddEdge("tTweezerSwitch", tTweezerDrop, true); // Turn OFF tweezer light 
-        p.AddEdge("tTweezerSwitch", tTweezerBackground, false); // Turn ON tweezer light
-
-        p.Pulse(0, tTweezerBackground, (int)Parameters["tLambdaLoadingDuration"], "tHamCamTrig"); // Background image
-
         // preset load
         MOTMasterScriptSnippet lm = new LoadMoleculeMOTNoSlowingEdge(p, Parameters);
         p.Pulse(patternStartBeforeQ, 0, (int)Parameters["QSwitchPulseDuration"], "DDS_Analog_Trg");  // DDS trigger
@@ -336,7 +357,8 @@ public class Patterns : MOTMasterScript
         int tCoilsOff = tMagtrapStart + (int)Parameters["tMagtrapDuration"];
         int tBlueMOTRampStart = tCoilsOff + (int)Parameters["tCoilOffDur"];
         int tBlueMOTRampEnd = tBlueMOTRampStart + (int)Parameters["BlueMOTRampDuration"];
-        int tLambdaLoadingStart = tBlueMOTRampEnd + (int)Parameters["tBlueMOTDuration"];
+        int tLambdaCoolingStart = tBlueMOTRampEnd + (int)Parameters["tBlueMOTDuration"];
+        int tLambdaLoadingStart = tLambdaCoolingStart + (int)Parameters["tLambdaCoolingDuration"];
         int tFreeFallStart = tLambdaLoadingStart + (int)Parameters["tLambdaLoadingDuration"];
         int tTweezerImage = tFreeFallStart + (int)Parameters["tFreeFallDuration"];
         int tTweezerDrop = tTweezerImage + (int)Parameters["tImageExpo"];
@@ -363,7 +385,11 @@ public class Patterns : MOTMasterScript
         p.AddChannel("tShimYcc");
         p.AddChannel("tShimZcc");
         p.AddChannel("tMOTccSwitch");
+        p.AddChannel("tTweezerVCA");
         // SET UP //
+
+        // Tweezer VCA
+        p.AddAnalogValue("tTweezerVCA", tHandover1Start, (double)Parameters["tTweezerSetVVA0"]);
 
         // Shim Fields CaF chamber
         p.AddAnalogValue("xShimCoilCurrent", 0, (double)Parameters["xShimLoadCurrent"]);
@@ -397,7 +423,7 @@ public class Patterns : MOTMasterScript
 
         //Tweezer RSD
         p.AddAnalogValue("tMOTccSwitch", 0, 0.0); // MOT coils switch-on (RSD)
-        p.AddAnalogValue("tMOTccSwitch", tLambdaLoadingStart, (double)Parameters["tMOTccSwitch"]); // MOT coils switch-off (RSD)
+        p.AddAnalogValue("tMOTccSwitch", tLambdaCoolingStart, (double)Parameters["tMOTccSwitch"]); // MOT coils switch-off (RSD)
 
         // MOT -> Compression -> Blue MOT -> Magtrap
         p.AddAnalogValue("MOTCoilsCurrent", 0, (double)Parameters["MOTCoilsCurrentValue"]);                                                                         // ON  - MOT
@@ -423,7 +449,7 @@ public class Patterns : MOTMasterScript
 
         // Ramp into blue mot in tweezer chamber
         p.AddLinearRamp("tMOTcc", tBlueMOTRampStart, (int)Parameters["BlueMOTRampDuration"], (double)Parameters["tBlueMOTField"]);
-        p.AddAnalogValue("tMOTcc", tLambdaLoadingStart, 0.0);
+        p.AddAnalogValue("tMOTcc", tLambdaCoolingStart, 0.0);
 
         return p;
     }
