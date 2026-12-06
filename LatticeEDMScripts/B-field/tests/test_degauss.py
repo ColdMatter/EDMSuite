@@ -570,3 +570,75 @@ def test_dg_reports_a_lag_and_still_releases_the_port(monkeypatch):
     assert not sess.serial.is_open
     assert exits == []
     assert any("fell behind" in w for w in warnings)
+
+
+# ------------------------------------------------- optional EMF monitor
+
+def test_emf_monitor_records_pickup_beside_the_stream(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    sess = DegaussSession(ctx, lab, settings(tmp_path, emf=True))
+    assert sess.run() == 0
+    d = doc_of(sess)
+    assert d["emf_monitor"]["wanted"] and d["emf_monitor"]["available"]
+    em = d["cycles"][0]["emf"]
+    assert em["error"] is None and em["file"] == "emf_c01.csv"
+    assert em["n_samples"] > 1000 and em["peak_V"] > 0.1
+    assert os.path.exists(os.path.join(sess.outdir, "emf_c01.csv"))
+    # drawn automatically after the cycle, in a child process
+    assert d["cycles"][0]["emf_compare"] == "emf_compare_c01.png"
+    assert os.path.exists(os.path.join(sess.outdir, "emf_compare_c01.png"))
+    # the comparison lines the pickup up with the drive coil
+    from bfield.analysis.emf import compare_cycle, write_outputs
+    table, info = compare_cycle(sess.outdir, 1)
+    import numpy as np
+    r = table["lam1_over_Phi1"]
+    assert np.isfinite(r).sum() > 10
+    for path in write_outputs(sess.outdir, 1, table, info):
+        assert os.path.exists(path)
+
+
+def test_missing_emf_card_does_not_stop_the_degauss(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    lab.world.inject(emf_missing=True)
+    sess = DegaussSession(ctx, lab, settings(tmp_path, emf=True))
+    assert sess.run() == 0
+    d = doc_of(sess)
+    assert d["outcome"] == "completed" and d["t0"]
+    assert d["emf_monitor"]["available"] is False
+    assert "not found" in d["emf_monitor"]["reason"]
+    assert any("EMF monitor unavailable" in w for w in d["warnings"])
+    assert "emf" not in d["cycles"][0]
+
+
+def test_emf_read_failure_mid_cycle_keeps_the_degauss(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    lab.world.inject(emf_fail_after_s=10.0)
+    sess = DegaussSession(ctx, lab, settings(tmp_path, emf=True))
+    assert sess.run() == 0
+    em = doc_of(sess)["cycles"][0]["emf"]
+    assert "read stopped" in em["error"]
+    assert em["file"] == "emf_c01.csv" and em["n_samples"] > 0
+
+
+def test_emf_monitor_off_by_default(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    sess = DegaussSession(ctx, lab, settings(tmp_path))
+    assert sess.run() == 0
+    d = doc_of(sess)
+    assert d["emf_monitor"]["wanted"] is False
+    assert not os.path.exists(os.path.join(sess.outdir, "emf_c01.csv"))
+
+
+def test_emf_cli_flags(monkeypatch):
+    import importlib.util
+    run_dir = os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "run")
+    monkeypatch.syspath_prepend(run_dir)
+    spec = importlib.util.spec_from_file_location(
+        "run_degauss", os.path.join(run_dir, "degauss.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    p = mod.build_parser()
+    assert p.parse_args(["--run"]).emf is None
+    assert p.parse_args(["--run", "--emf"]).emf is True
+    assert p.parse_args(["--run", "--no-emf"]).emf is False

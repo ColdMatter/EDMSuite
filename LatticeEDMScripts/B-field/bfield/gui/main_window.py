@@ -41,6 +41,7 @@ from bfield.gui.forms import FORMS
 from bfield.gui.qt_ui import Bridge, QtUI
 from bfield.gui.analysis_panel import AnalysisPanel
 from bfield.gui.dg_live import DgReplay, DgTraces
+from bfield.gui.pressure_panel import PressurePanel
 from bfield.gui.plot_export import PlotActions, legend_outside
 from bfield.gui.sensor_panel import SensorPanel
 from bfield.gui.sim_operator import SimOperator
@@ -495,6 +496,8 @@ class MainWindow(QMainWindow):
         self.dg_timer = QTimer(self)
         self.dg_timer.timeout.connect(self.dg_traces.flush)
         self.dg_timer.start(DG_REDRAW_MS)
+        if (self.config.section("pressure") or {}).get("autostart"):
+            QTimer.singleShot(0, self.pressure.start)
 
     # -- layout ---------------------------------------------------------
 
@@ -608,6 +611,16 @@ class MainWindow(QMainWindow):
         self.analysis_stack.addWidget(self.analysis)
         self.analysis_stack.addWidget(self.dg_replay)
         right.addTab(self.analysis_stack, TAB_TITLES[False][1])
+        # ITR90 gauges on the USB-6008; follows the Simulated/Bench switch
+        self.pressure = PressurePanel(
+            self.config,
+            lambda: (not self.bench(), self.data_dir(),
+                     None if self.bench() else self.world),
+            say=self.append)
+        right.addTab(self.pressure, "Pressure")
+        # its settings and Start / Stop sit under the procedure's, on the
+        # left: it runs alongside them (often for days)
+        ll.addWidget(self.pressure.controls)
         self.sim_panel = SimPanel(self.world, load_sensors(self.config))
         # scrollable, so the tall panel does not pin the top half's height
         # (a tab widget is as tall as its tallest tab; the divider to the
@@ -705,6 +718,7 @@ class MainWindow(QMainWindow):
         folder = self.data_dir()
         self.data_label.setText(f"data: {folder}")
         self.data_label.setToolTip(folder)
+        self.pressure.restart_if_running()
         self.append("[lab] " + (
             f"BENCH: the QZFM and Degauss tabs drive the real hardware; "
             f"data goes to {folder}" if bench else
@@ -900,6 +914,7 @@ class MainWindow(QMainWindow):
                 "Close the window again once it has finished.")
             event.ignore()
             return
+        self.pressure.stop()
         event.accept()
 
     # -- signals from the worker ----------------------------------------
@@ -944,6 +959,8 @@ class MainWindow(QMainWindow):
             elif event == "rows":
                 rows, columns = payload
                 self.dg_traces.add_rows(rows, columns, draw=False)
+            elif event == "emf":
+                self.dg_traces.add_emf(*payload, draw=False)
             elif event == "end":
                 self.dg_traces.end_cycle(payload)
         except Exception as e:      # a display must never stop a run

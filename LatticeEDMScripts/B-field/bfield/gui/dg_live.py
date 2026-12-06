@@ -4,7 +4,10 @@ What Twinleaf's DG Control VI shows, drawn from the stream the degauss
 program already captures: current and voltage against time with the
 phase changes marked, and the I-V loop. Every cycle's loop stays on the
 I-V plot (older ones paler) so loops can be compared, e.g. the
-amplitudes of a stepped --check.
+amplitudes of a stepped --check. With the EMF monitor on, a third panel
+under them shows the pickup coil's EMF (time from the DG trigger, the
+PC clock; the DG traces run on row count, so the two line up to about
+a second).
 
   DgTraces      the plots, a QWidget (the GUI's degauss tabs use it)
   DgLiveWindow  a top-level window around it for run/degauss.py --plot
@@ -93,6 +96,9 @@ class DgTraces(QWidget):
         lay.addWidget(self.z_label)
         glw = pg.GraphicsLayoutWidget()
         glw.setBackground("w")
+        self.glw = glw
+        self.p_e = None             # the pickup EMF panel, made on first data
+        self.c_e = None
         lay.addWidget(glw, 2)
         self.p_i = glw.addPlot(row=0, col=0)
         self.p_v = glw.addPlot(row=1, col=0)
@@ -120,6 +126,8 @@ class DgTraces(QWidget):
         self._reset_cycle()
 
     def _reset_cycle(self):
+        self.emf_t = []             # numpy chunks of the pickup EMF
+        self.emf_v = []
         self.n = 0
         self.I = np.empty(0)
         self.V = np.empty(0)
@@ -140,6 +148,8 @@ class DgTraces(QWidget):
         self.c_l = None
         self.c_i.setData([], [])
         self.c_v.setData([], [])
+        if self.c_e is not None:
+            self.c_e.setData([], [])
         self._reset_cycle()
         self.label.setText("no degauss cycle yet")
         self.z_label.setText(Z_NONE)
@@ -154,6 +164,8 @@ class DgTraces(QWidget):
         self._reset_cycle()
         self.c_i.setData([], [])
         self.c_v.setData([], [])
+        if self.c_e is not None:
+            self.c_e.setData([], [])
         pg = self.pg
         # earlier loops stay, paler, for comparison
         for c in self.loops:
@@ -200,6 +212,39 @@ class DgTraces(QWidget):
                            f"|I| {peak:.2f} A, {self.n} rows")
         self.z_label.setText(z_text(self.Z, self.S))
 
+    def _emf_panel(self):
+        if self.p_e is None:
+            pg = self.pg
+            self.p_e = self.glw.addPlot(row=2, col=0)
+            self.p_e.setXLink(self.p_i)
+            self.p_e.setLabel("left", "pickup EMF", units="V")
+            self.p_e.setLabel("bottom", "time from trigger", units="s")
+            self.p_e.showGrid(x=True, y=True, alpha=0.3)
+            self.p_e.setDownsampling(auto=True, mode="peak")
+            self.p_e.setClipToView(True)
+            self.c_e = self.p_e.plot(pen=pg.mkPen("#6d4c41", width=1))
+        return self.p_e
+
+    def add_emf(self, t, v, draw=True):
+        """Append pickup-coil samples (t s from the trigger, V)."""
+        t = np.asarray(t, dtype=float)
+        if not t.size:
+            return
+        self._emf_panel()
+        self.emf_t.append(t)
+        self.emf_v.append(np.asarray(v, dtype=float))
+        if draw:
+            self._draw_emf()
+        else:
+            self.dirty = True
+
+    def _draw_emf(self):
+        if self.c_e is not None and self.emf_t:
+            if len(self.emf_t) > 1:     # keep one chunk: cheap redraws
+                self.emf_t = [np.concatenate(self.emf_t)]
+                self.emf_v = [np.concatenate(self.emf_v)]
+            self.c_e.setData(self.emf_t[0], self.emf_v[0])
+
     def _phase_line(self, k, code):
         pg = self.pg
         col = PHASE_COLOURS.get(code, "#000000")
@@ -237,6 +282,7 @@ class DgTraces(QWidget):
             self.c_l.setData(self.V, self.I)
         for line in self.phase_lines:
             line.setPos(line._row / r)
+        self._draw_emf()
 
     def end_cycle(self, rec):
         """The cycle's record is final: exact row rate, outcome."""
@@ -257,10 +303,28 @@ class DgTraces(QWidget):
         info = session_info(path)
         self.start_cycle(idx, info["title"], label=label or stream_label(path))
         self.add_rows(rows, columns)
+        emf = emf_beside(path)
+        if emf is not None:
+            self.add_emf(*emf, draw=False)
         self._redraw(info["rate_hz"]
                      or rate_from_taper(self.S, info.get("taper_s"))
                      or STREAM_ROW_HZ_NOMINAL)
         return True
+
+
+def emf_beside(stream_path):
+    """(t, emf) from the emf_cNN.csv next to a stream_cNN.csv, or None."""
+    import re
+    d, f = os.path.split(stream_path)
+    m = re.match(r"stream_c(\d+)\.csv$", f)
+    if not m:
+        return None
+    path = os.path.join(d, f"emf_c{m.group(1)}.csv")
+    if not os.path.exists(path):
+        return None
+    from bfield.analysis.emf import load_emf
+    t, v, _meta = load_emf(path)
+    return t, v
 
 
 def ohm_array(rows, columns):
@@ -344,6 +408,12 @@ class DgLiveWindow:
             self.t_drawn = time.monotonic()
             self.draw_cost = self.t_drawn - now
         self.pump()
+
+    def emf(self, t, v):
+        """Pickup-coil samples; drawn with the next redraw."""
+        if self.win is None or self.closed:
+            return
+        self.traces.add_emf(t, v, draw=False)
 
     def end_cycle(self, rec):
         if self.win is None or self.closed:

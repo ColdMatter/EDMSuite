@@ -560,6 +560,10 @@ class FakeTioDevice:
     def __init__(self, port, world):
         self.port = port
         self.world = world
+        # the simulated EMF monitor's pickup coil sees this unit's drive
+        # (by world file: the GUI's pressure service has its own World)
+        if getattr(world, "path", None):
+            SIM_DG_BY_WORLD[os.path.abspath(world.path)] = self
         self.wave = {"current": 5.0, "frequency": 15.0, "soaktime": 15.0,
                      "duration": 300.0}      # arrives holding 5 A (D-7)
         self.t_trig = None
@@ -740,6 +744,124 @@ class FakeTioDevice:
 
     def close(self):
         self.closed = True
+
+
+SIM_PICKUP_M_H = 2.0e-3     # pickup-coil mutual inductance (sim only)
+SIM_DG_BY_WORLD = {}        # world path -> the FakeTioDevice driving it
+SIM_PRESSURE_MBAR = {"ai1": 3.0e-7, "ai2": 4.0e-3, "ai3": 2.0e-5}
+
+
+def sim_dg_current(world, ts):
+    """Drive current of the world's simulated DG at times ts
+    (envelope interpolated across the block)."""
+    import numpy as np
+    dg = SIM_DG_BY_WORLD.get(os.path.abspath(world.path))
+    if dg is None or dg.t_trig is None:
+        return np.zeros(len(ts))
+    tr = ts - dg.t_trig
+    env = np.interp(tr, [tr[0], tr[-1] + 1e-12],
+                    [dg._phase_at(tr[0])[1], dg._phase_at(tr[-1])[1]])
+    return (dg.wave["current"] * env
+            * np.sin(2 * np.pi * dg.wave["frequency"] * tr))
+
+
+class SimUsb6008Multi:
+    """The shared USB-6008 task (bfield.devices.usb6008_service) in the
+    simulator: ITR90 voltages on the gauge inputs (world "pressure_mbar",
+    default SIM_PRESSURE_MBAR), the pickup EMF on any other input.
+    World inject: usb6008_missing=True."""
+
+    def __init__(self, world, device="Dev2"):
+        self.world = world
+        self.device = device
+        self.channels = []
+        self.fs = None
+        self._t = None
+        self._last_i = None
+
+    def open(self, channels, fs):
+        if self.world.read().get("inject", {}).get("usb6008_missing"):
+            raise OSError(f"{self.device} not found (NI devices: ['Dev3']) "
+                          f"-- is the USB-6008 plugged in?")
+        self.channels = list(channels)
+        self.fs = float(fs)
+        self._t = clock.monotonic()
+        self._last_i = None
+
+    def read(self, n):
+        import numpy as np
+        from bfield.devices.itr90 import volts_from_mbar
+        doc = self.world.read()
+        if doc.get("inject", {}).get("usb6008_missing"):
+            raise OSError("simulated USB-6008 unplugged")
+        dt = 1.0 / self.fs
+        ts = self._t + dt * np.arange(n)
+        wait = ts[-1] - clock.monotonic()
+        if wait > 0:
+            clock.sleep(wait)
+        self._t = ts[-1] + dt
+        p = dict(SIM_PRESSURE_MBAR)
+        p.update(doc.get("pressure_mbar") or {})
+        out = np.zeros((len(self.channels), n))
+        i = sim_dg_current(self.world, ts)
+        prev = i[0] if self._last_i is None else self._last_i
+        emf = -SIM_PICKUP_M_H * np.diff(np.concatenate([[prev], i])) / dt
+        self._last_i = i[-1]
+        rng = np.random.default_rng()
+        for k, (ch, vr) in enumerate(self.channels):
+            if ch in p:
+                out[k] = volts_from_mbar(p[ch]) + 0.003 * rng.standard_normal(n)
+            else:
+                out[k] = emf
+            out[k] = np.clip(out[k], -vr, vr)
+        return out
+
+    def close(self):
+        self.channels = []
+
+
+class SimEmfDaq:
+    """The USB-6008 reading the pickup coil: EMF = -M dI/dt of whatever
+    the simulated DG is driving. World inject: emf_missing=True (no
+    card), emf_fail_after_s=<s> (the read dies part-way)."""
+
+    def __init__(self, world, cfg):
+        self.world = world
+        self.cfg = cfg
+        self.fs = float(cfg["fs_hz"])
+        self._t = None
+        self._t_open = None
+        self._last_i = None
+
+    def open(self):
+        inject = self.world.read().get("inject", {})
+        if inject.get("emf_missing"):
+            raise OSError(f"{self.cfg['device']} not found (NI devices: "
+                          f"['Dev3']) -- is the USB-6008 plugged in?")
+        self._t = self._t_open = clock.monotonic()
+
+    def _current(self, ts):
+        return sim_dg_current(self.world, ts)
+
+    def read(self, n):
+        import numpy as np
+        fail = self.world.read().get("inject", {}).get("emf_fail_after_s")
+        if fail is not None and self._t - self._t_open >= float(fail):
+            raise OSError("simulated USB-6008 read failure")
+        dt = 1.0 / self.fs
+        ts = self._t + dt * np.arange(n)
+        wait = ts[-1] - clock.monotonic()
+        if wait > 0:
+            clock.sleep(wait)
+        i = self._current(ts)
+        prev = i[0] if self._last_i is None else self._last_i
+        emf = -SIM_PICKUP_M_H * np.diff(np.concatenate([[prev], i])) / dt
+        self._last_i = i[-1]
+        self._t = ts[-1] + dt
+        return np.clip(emf, -self.cfg["vrange_V"], self.cfg["vrange_V"])
+
+    def close(self):
+        pass
 
 
 def dg_backend(world):

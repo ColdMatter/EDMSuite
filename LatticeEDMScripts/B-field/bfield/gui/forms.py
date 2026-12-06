@@ -497,6 +497,11 @@ class DegaussForm(ProcedureForm):
                              "the connected winding -- required for a run")
         self.max_amp = self.add("Max amplitude", _num(
             0.1, 10, float(d.get("max_amp_A", 8.0)), 2, 0.5, "A"))
+        emf = self.config.section("emf_monitor") or {}
+        self.emf = self.add("EMF monitor", _checked(bool(emf.get("enabled"))),
+                            "record the free pickup coil on the USB-6008 "
+                            "(emf_cNN.csv); skipped with a warning if the "
+                            "card is not connected")
         self.add_outdir("Degauss (DegaussCheck for check)")
 
     def quick_test(self):
@@ -511,7 +516,7 @@ class DegaussForm(ProcedureForm):
             freq=self.freq.value(), soak=self.soak.value(),
             taper=self.taper.value(), max_amp=self.max_amp.value(),
             coil=self.coil.text().strip() or None, outdir=self.outdir(),
-            name=self.run_name())
+            name=self.run_name(), emf=self.emf.isChecked())
         return Job(f"Degauss {mode}",
                    lambda ctx, lab: DegaussSession(ctx, lab, s).run())
 

@@ -110,6 +110,22 @@ class Lab:
                               backend=dg_backend(self.world))
         return TwinleafDG(port, ctx, warnings)
 
+    def emf_daq(self, cfg):
+        """The USB-6008 reading the EMF monitor's pickup coil (cfg from
+        bfield.devices.emf_monitor.emf_config). When the GUI's pressure
+        monitor already holds that card, its channel of the shared task;
+        otherwise the card itself."""
+        from bfield.devices.usb6008_service import active
+        svc = active()
+        if svc is not None and svc.serves(cfg["device"], self.sim):
+            return svc.client(cfg["channel"], cfg["vrange_V"], cfg["fs_hz"])
+        if self.sim:
+            from bfield.devices.simulated import SimEmfDaq
+            return SimEmfDaq(self.world, cfg)
+        from bfield.devices.emf_monitor import NIEmfDaq
+        return NIEmfDaq(cfg["device"], cfg["channel"], cfg["vrange_V"],
+                        cfg["fs_hz"])
+
     def scope(self, ctx, resource=None, channel=None):
         from bfield.devices.scope import TBS1052B
         sc = self.config.section("scope")

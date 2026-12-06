@@ -28,6 +28,11 @@ t = 45.9-47.2 s (status -3, ~14 s decay) one session, then ran clean
 cold the next day; 8 A / 60 s has always completed; stream CSVs under
 degaussingtest/ are the vendor attachment.
 
+Optional EMF monitor (bfield.devices.emf_monitor): a free pickup coil
+read by the USB-6008 during each check / run cycle, saved as
+emf_cNN.csv. On when [emf_monitor] enabled or settings.emf; a missing
+card never stops the degauss, it is only reported.
+
 Exit codes: 0 verified pass / 30 QC refused, stream missing, or a check
 step unverified (walls NOT trusted) / 10 connect / 13 config / 32
 readback refused the trigger (nothing driven) / 130 stop / 1 crash.
@@ -136,6 +141,8 @@ class DegaussSettings:
     confirm_checklist: bool = False
     decimation: int | None = None # degauss.data.decimation for the run
                                   # (restored afterwards); None = untouched
+    emf: bool | None = None       # EMF monitor (pickup coil on the
+                                  # USB-6008); None = [emf_monitor] enabled
     extra: dict = field(default_factory=dict)
 
 
@@ -630,7 +637,9 @@ class DegaussSession:
             "max_amp": s.max_amp, "device": None, "settings_before": None,
             "cycles": [], "warnings": [], "abort": None,
             "outcome": "crashed", "end_reason": None, "t0": None,
+            "emf_monitor": None,
         }
+        self.emf_cfg = None         # set when the EMF monitor is wanted
 
     @property
     def warnings(self):
@@ -665,6 +674,7 @@ class DegaussSession:
                 self.path = os.path.join(self.outdir, "degauss_session.json")
                 self.ctx.say("out", self.outdir)
                 self._live("set_outdir", self.outdir)
+            self._plan_emf()
             self.dg = self.lab.degausser(self.ctx, self.warnings, s.port)
             try:
                 if s.mode == "status":
@@ -724,6 +734,113 @@ class DegaussSession:
                      "driven")
         self.ctx.ask("Are the endcaps closed (final configuration)?",
                      "safety checklist declined -- nothing driven")
+
+    # -- the optional EMF monitor ----------------------------------------
+
+    def _plan_emf(self):
+        """Decide whether this session records the pickup coil. A bad
+        [emf_monitor] section is a warning, never a refusal: the degauss
+        does not depend on it."""
+        from bfield.devices.emf_monitor import emf_config
+        if self.s.mode not in ("check", "run") or self.outdir is None:
+            return
+        try:
+            cfg = emf_config(self.lab.config)
+        except ConfigError as e:
+            if self.s.emf:
+                self.warn(f"EMF monitor off: {e}")
+            self.doc["emf_monitor"] = {"wanted": bool(self.s.emf),
+                                       "available": False, "reason": str(e)}
+            return
+        wanted = cfg["enabled"] if self.s.emf is None else bool(self.s.emf)
+        self.doc["emf_monitor"] = {"wanted": wanted, "available": None,
+                                   "config": cfg}
+        if wanted:
+            self.emf_cfg = cfg
+            self.ctx.say("emf", f"EMF monitor on: {cfg['device']}/"
+                                f"{cfg['channel']}, {cfg['fs_hz']:g} S/s, "
+                                f"+/-{cfg['vrange_V']:g} V, "
+                                f"{cfg['pickup_turns']} turn(s)")
+
+    def _emf_start(self, idx):
+        """An EmfMonitor already sampling, or None (off, or the card is
+        not there -- said once, then skipped for the session)."""
+        if self.emf_cfg is None:
+            return None
+        from bfield.devices.emf_monitor import open_emf_monitor
+        try:
+            mon = open_emf_monitor(self.lab, self.emf_cfg,
+                                   os.path.join(self.outdir,
+                                                f"emf_c{idx:02d}.csv"),
+                                   say=self.ctx.say)
+        except Exception as e:
+            mon = None
+            err = f"{type(e).__name__}: {e}"
+        else:
+            if mon.start():
+                self.doc["emf_monitor"]["available"] = True
+                return mon
+            err = mon.error
+        self.doc["emf_monitor"].update(available=False, reason=err)
+        self.emf_cfg = None
+        self.warn(f"EMF monitor unavailable ({err}) -- the degauss carries "
+                  f"on without it")
+        return None
+
+    def _emf_stop(self, mon, rec, idx):
+        """Finish the pickup record into rec["emf"]. Never raises."""
+        if mon is None:
+            return
+        try:
+            em = mon.stop()
+        except Exception as e:
+            em = {"file": None, "error": f"{type(e).__name__}: {e}"}
+        rec["emf"] = em
+        self._live_emf(mon)
+        if em.get("error"):
+            self.warn(f"cycle {idx}: EMF monitor: {em['error']} (the "
+                      f"degauss itself is unaffected)")
+        if em.get("file"):
+            self.ctx.say(f"cycle {idx}", f"EMF monitor: {em['file']}, "
+                         f"{em.get('seconds')} s, peak {em.get('peak_V')} V")
+        if (em.get("rail_fraction") or 0) >= 0.98:
+            self.warn(f"cycle {idx}: the pickup EMF reached the "
+                      f"+/-{em.get('vrange_V')} V range -- clipped; raise "
+                      f"[emf_monitor] vrange_V or use fewer turns")
+
+    def _live_emf(self, mon):
+        """New pickup samples to the live display, if both exist."""
+        if mon is None or self.live is None:
+            return
+        try:
+            t, v = mon.new_samples()
+        except Exception:
+            return
+        if len(t):
+            self._live("emf", t, v)
+
+    def _emf_compare(self, idx, rec):
+        """emf_compare_cNN.png/.csv: the pickup flux against the drive
+        coil's, drawn by a child process after the cycle (as the stream
+        figure). Never raises; returns the PNG name or None."""
+        if not (rec.get("emf") or {}).get("file") or not rec.get("stream_csv"):
+            return None
+        import sys
+        self.write()        # the child reads this cycle's record
+        name = f"emf_compare_c{idx:02d}.png"
+        try:
+            self._run_child(
+                [sys.executable, "-m", "bfield.analysis.emf", self.outdir,
+                 "--cycle", str(idx)],
+                os.path.join(self.outdir, name))
+        except Exception as e:
+            self.warn(f"cycle {idx}: EMF comparison not drawn "
+                      f"({type(e).__name__}: {e}); draw it later with "
+                      f"python -m bfield.analysis.emf <run folder> "
+                      f"--cycle {idx}")
+            return None
+        self.ctx.say(f"cycle {idx}", f"EMF comparison: {name}")
+        return name
 
     def _make_outdir(self):
         if self.s.mode == "status" and self.s.outdir is None:
@@ -1147,10 +1264,13 @@ class DegaussSession:
         # caller-owned rows: whatever was drained before an exception
         # survives, so an aborted cycle keeps its partial waveform (E-3)
         rows = []
+        emf = self._emf_start(idx)
         # every exit that is not a confirmed completion must attempt
         # abort; trigger() stays inside the try (a timed-out RPC may fire)
         try:
             rec["trigger"] = clock.iso_now()
+            if emf is not None:
+                emf.mark_trigger()
             dg.trigger()
             # a record on disk even if the process dies mid-cycle
             # (2026-11-10: 002 left an empty folder)
@@ -1182,6 +1302,7 @@ class DegaussSession:
                                    else round(rtt * 1000.0, 1)])
                 t_draw = clock.monotonic()
                 self._live("update", rows, dg.columns)
+                self._live_emf(emf)
                 # drawing time comes out of the poll wait, so the stream
                 # drain keeps its original pace (STREAM_POLL_ROWS per poll)
                 drawn_s = clock.monotonic() - t_draw
@@ -1202,8 +1323,10 @@ class DegaussSession:
             self._live("update", rows, dg.columns)
         except BaseException:
             self._stop_and_report(rec, idx, rows)
+            self._emf_stop(emf, rec, idx)
             raise
         rec["end"] = clock.iso_now()
+        self._emf_stop(emf, rec, idx)
         rec["n_rows"] = len(rows)
         # most rows waiting in tio's 1000-row queue at one poll
         rec["stream_queue_peak"] = getattr(dg, "queue_peak", None)
@@ -1245,6 +1368,7 @@ class DegaussSession:
                       f"probably limited the drive; lower the amplitude or "
                       f"use a 5 Hz pass")
         rec["figure"] = self._save_figure(idx, rows, dg.columns, rec)
+        rec["emf_compare"] = self._emf_compare(idx, rec)
         self._live("end_cycle", rec)
         return rec, rows
 
@@ -1295,26 +1419,32 @@ class DegaussSession:
                 os.path.join(self.outdir, os.path.basename(csv_name)), png,
                 (rec.get("qc") or {}).get("stream_rate_hz"),
                 cycle_title(rec, self.s.coil, os.path.basename(self.outdir)))
-            proc = subprocess.Popen(
-                cmd, cwd=PROJECT_DIR, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            t_end = time.monotonic() + FIGURE_TIMEOUT_S     # real seconds
-            while proc.poll() is None:
-                if time.monotonic() > t_end:
-                    proc.kill()
-                    raise TimeoutError(f"no figure after {FIGURE_TIMEOUT_S:g} s")
-                self._sleep(0.1)        # keeps a live window responsive
-            out = (proc.stdout.read() or b"").decode("utf-8", "replace")
-            if proc.returncode != 0 or not os.path.exists(png):
-                tail = out.strip().splitlines()[-1:] or ["no output"]
-                raise RuntimeError(f"exit {proc.returncode}: {tail[0]}")
+            self._run_child(cmd, png)
             return name
         except Exception as e:
             self.warn(f"cycle {idx}: waveform figure not saved "
                       f"({type(e).__name__}: {e}); draw it later with "
                       f"python -m bfield.analysis.dg_waveform <stream csv>")
             return None
+
+    def _run_child(self, cmd, png):
+        """Run a figure-drawing child process to completion (its own
+        interpreter lock, so tio's serial thread is never starved);
+        raises unless it exits 0 and `png` exists."""
+        proc = subprocess.Popen(
+            cmd, cwd=PROJECT_DIR, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        t_end = time.monotonic() + FIGURE_TIMEOUT_S     # real seconds
+        while proc.poll() is None:
+            if time.monotonic() > t_end:
+                proc.kill()
+                raise TimeoutError(f"no figure after {FIGURE_TIMEOUT_S:g} s")
+            self._sleep(0.1)        # keeps a live window responsive
+        out = (proc.stdout.read() or b"").decode("utf-8", "replace")
+        if proc.returncode != 0 or not os.path.exists(png):
+            tail = out.strip().splitlines()[-1:] or ["no output"]
+            raise RuntimeError(f"exit {proc.returncode}: {tail[0]}")
 
 
 def run_degauss(ctx, lab, settings):
