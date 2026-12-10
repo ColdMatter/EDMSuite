@@ -96,9 +96,7 @@ class TOFCollectorTab(ModeTab):
             else:
                 r["diff err"] = np.sqrt(r["on err"]**2 + r["off err"]**2)
             if four:
-                g = EDM.FourShotGated(arrays, s["SigStart"], s["SigEnd"])
-                tconv = EDM.ScanTconv(arrays)
-                g = {k: v*tconv for k, v in g.items()}
+                g = EDM.FourShotGated(arrays, s["SigStart"], s["SigEnd"])   # already ms.V
             else:
                 g = EDM.GatedOnOff(arrays, s["SigStart"], s["SigEnd"], s["BkgStart"], s["BkgEnd"], s["detector"])
             ratio = g["on"]/g["off"]

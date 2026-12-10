@@ -112,6 +112,30 @@ def test_setpoint_tab_wm_lock(make_tab):
     np.testing.assert_allclose(r["scans"]["007_0"]["x"], sp*1e3)
 
 
+
+def test_setpoint_tab_no_off_shots(make_tab):
+    from analysis_gui.modes.setpoint import SetpointTab
+    sp = np.linspace(-1, 1, 21)
+    scans = {}
+    for k in range(2):
+        on = 2*(1 - 0.3*np.exp(-(sp - 0.2)**2/(2*0.1**2)))
+        scans["005_%d" % k] = onoff_scan(on, np.full(21, 2.), sp, noise=0.01, seed=k, wm=np.full(21, 270.26))
+        scans["005_%d" % k]["off"] = scans["005_%d" % k]["time off"] = None
+    gates = {"SigStart": 20, "SigEnd": 30, "BkgStart": 60, "BkgEnd": 70, "XAxis": "native"}
+    tab = make_tab(SetpointTab)
+    assert "no Off shots" in tab.check_scan(scans["005_0"])
+    # without the tick: a clear message, no crash
+    tab.scans = scans
+    for k, v in gates.items():
+        tab.form.set_raw(k, v)
+    tab.run()
+    assert tab.messages and "Ignore Off shots" in tab.messages[-1][1]
+    tab.messages.clear()
+    r = run_and_draw(tab, scans, dict(gates, IgnoreOff=True))
+    assert tab.check_scan(scans["005_0"]) == ""
+    assert r["fit"]["best fit"][0] == pytest.approx(0.2, abs=0.02)
+    assert "On signal (ms.V)" in tab.tables["binned"].rows[0]
+
 def test_slowing_tab(make_tab):
     from analysis_gui.modes.slowing import SlowingTab
     sp = np.linspace(-1.7, -0.7, 30)

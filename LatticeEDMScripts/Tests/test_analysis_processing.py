@@ -262,7 +262,17 @@ def test_four_shot_gated_matches_GetGatedAvgCounts4Shot():
     for shot in ["on", "off"]:
         tofs = spp_to_gettofs(A[shot])
         ref = EDM.GetGatedAvgCounts4Shot(FakeScan(raw), tofs[0] - tofs[1], t, 27, 37)
-        np.testing.assert_allclose(EDM.FourShotGated(A, 27, 37)[shot], ref, rtol=1e-10)
+        # the legacy function gives V x samples; FourShotGated gives ms.V
+        np.testing.assert_allclose(EDM.FourShotGated(A, 27, 37)[shot], ref*A["settings"]["Tconv"],
+                                   rtol=1e-10)
+
+
+def test_four_shot_gated_is_integral_in_ms_V():
+    """Gate integral of a known pulse: amplitude x sqrt(2 pi) x width (ms), in ms.V"""
+    A = four_shot_scan([1.5], [2.0], [0.], shots=1)
+    g = EDM.FourShotGated(A, 5., 45.)     # pulse at 25 ms, 3 ms rms width, well inside the gate
+    np.testing.assert_allclose(g["on"], 1.5*np.sqrt(2*np.pi)*3., rtol=1e-3)
+    np.testing.assert_allclose(g["off"], 2.0*np.sqrt(2*np.pi)*3., rtol=1e-3)
 
 
 # --------------------------------------------------------------- Duration
@@ -341,6 +351,22 @@ def test_setpoint_curves_sorted_and_frequencies():
     v = EDM.FreqToVelocity(542.8 - 1e-6, 542.8, 552e-9)
     assert v == pytest.approx(0.552)
 
+
+
+def test_setpoint_curves_ignore_off():
+    sp = np.linspace(-1, 1, 5)
+    A = onoff_scan([1, 2, 3, 4, 5], [2.]*5, sp)
+    ax = {"mode": "setpoint", "TCLconv": -200., "offset": None}
+    full = EDM.SetpointScanCurves(A, ax, *GATES)
+    C = EDM.SetpointScanCurves(A, ax, *GATES, IgnoreOff=True)
+    np.testing.assert_allclose(C["on"], full["on"])
+    np.testing.assert_allclose(C["ratio"], C["on"])
+    assert np.all(np.isnan(C["off"]))
+    # a scan with no Off shots at all
+    A["off"], A["time off"] = None, None
+    with pytest.raises(ValueError, match="no Off shots"):
+        EDM.SetpointScanCurves(A, ax, *GATES)
+    np.testing.assert_allclose(EDM.SetpointScanCurves(A, ax, *GATES, IgnoreOff=True)["ratio"], full["on"])
 
 def test_bin_xy():
     X = np.array([0., 0., 1., 1., 2.])
