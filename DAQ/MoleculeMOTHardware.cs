@@ -107,7 +107,7 @@ namespace DAQ.HAL
             AddDigitalOutputChannel("cameraTrigger2", digitalPatternBoardAddress, 1, 7);
             AddDigitalOutputChannel("aoPatternTrigger", digitalPatternBoardAddress, 1, 0);
             
-            AddDigitalOutputChannel("Broken_2", digitalPatternBoardAddress, 1, 2);
+            AddDigitalOutputChannel("TweezerChamberMOT2Shutter", digitalPatternBoardAddress, 1, 2); // high = blocked
             AddDigitalOutputChannel("v1Shutter", digitalPatternBoardAddress, 2, 3);
             AddDigitalOutputChannel("bXLockBlock", digitalPatternBoardAddress, 1, 3);
             AddDigitalOutputChannel("v00LockBlock", digitalPatternBoardAddress, 2, 1);

@@ -327,6 +327,8 @@ public class Patterns : MOTMasterScript
         // Tweezer Chamber CaF Light Shutter
         p.AddEdge("TweezerChamberMOTShutter", tBlueMOTRampEnd - 20000, true); //Shutter CaF light to tweezer chamber - OPEN
         p.AddEdge("TweezerChamberMOTShutter", Move2Start, false);
+        p.AddEdge("TweezerChamberMOT2Shutter", tTweezerImage, true); // block during the loaded image
+        p.AddEdge("TweezerChamberMOT2Shutter", tTweezerDrop, false);
 
         // Optical pumping
         p.DownPulse(OPStart, 0, (int)Parameters["OpticalPumpingDuration"], "BXOpticalPumpingSwitch");
