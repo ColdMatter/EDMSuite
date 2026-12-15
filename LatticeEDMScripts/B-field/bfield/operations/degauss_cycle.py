@@ -8,9 +8,13 @@ waveform (CSV) and the status-phase timeline, QCs the taper, records t0
 for the relaxation series, and writes <outdir>/degauss_session.json on
 every exit path.
 
-Modes: status (identity / RPC list / waveform settings); check (stepped
-short cycles, |Z| collapse marks wall saturation, stops at the first
-unverified taper); run (one full cycle).
+Modes: status (identity / RPC list / waveform settings / whether a cycle
+is running); check (stepped short cycles, |Z| collapse marks wall
+saturation, stops at the first unverified taper); run (one full cycle);
+watch (follow a cycle already running -- e.g. one started before the
+program died -- until the unit is idle, saving its stream; triggers
+nothing, Stop aborts it). check and run refuse to trigger while the unit
+is mid-cycle.
 
 Safety: QZFM 19V power switch OFF before any energized mode (sensor may
 stay in the bore); amplitude capped at max_amp (default 8 A = vendor
@@ -24,6 +28,11 @@ t = 45.9-47.2 s (status -3, ~14 s decay) one session, then ran clean
 cold the next day; 8 A / 60 s has always completed; stream CSVs under
 degaussingtest/ are the vendor attachment.
 
+Optional EMF monitor (bfield.devices.emf_monitor): a free pickup coil
+read by the USB-6008 during each check / run cycle, saved as
+emf_cNN.csv. On when [emf_monitor] enabled or settings.emf; a missing
+card never stops the degauss, it is only reported.
+
 Exit codes: 0 verified pass / 30 QC refused, stream missing, or a check
 step unverified (walls NOT trusted) / 10 connect / 13 config / 32
 readback refused the trigger (nothing driven) / 130 stop / 1 crash.
@@ -31,10 +40,12 @@ readback refused the trigger (nothing driven) / 130 stop / 1 crash.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import subprocess
 import time
+import traceback
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -45,9 +56,11 @@ from bfield.analysis.dg_waveform import (cycle_title, figure_command,
 from bfield.constants import (DG_BENCH_FREQ_HZ, DG_RECIPE_AMP_A,
                               DG_TAPER_FALLBACK_S, dg_cycle_plan_s)
 from bfield.devices.degausser import (DG_FREQ_HARD_HZ, DG_OUTPUT_MAX_A,
+                                      DG_FIXED_PHASE_S,
                                       DG_OUTPUT_MAX_V, DG_PHASE_CODES,
                                       DG_PHASE_NAMES, DG_SOAK_HARD_S,
-                                      DG_TAPER_HARD_S, WAVEFORM_KEYS,
+                                      DG_STATUS_TEXT, DG_TAPER_HARD_S,
+                                      WAVEFORM_KEYS,
                                       fmt_status, rpc_name, status_is_idle)
 from bfield.config import PROJECT_DIR
 from bfield.errors import (BFieldError, ConfigError, DgError, ReadbackError,
@@ -80,6 +93,7 @@ QC_PEAK_FRAC = 0.80                 # drive peak below this fraction of the
 READBACK_REL_TOL = 1e-4             # float32 quantization allowance;
                                     # still catches a firmware clamp
 ABORT_CONFIRM_S = 10.0              # bounded idle poll after degauss.abort
+MODES = ("status", "check", "run", "watch")
 
 # a cut taper leaves the walls magnetized by an unmeasured amount;
 # true in all three abort states, so said once here
@@ -112,7 +126,7 @@ def parse_amps(text):
 
 @dataclass
 class DegaussSettings:
-    mode: str = "run"             # status | check | run
+    mode: str = "run"             # status | check | run | watch
     port: str | None = None
     amp: float | None = None
     amps: list | None = None
@@ -127,13 +141,15 @@ class DegaussSettings:
     confirm_checklist: bool = False
     decimation: int | None = None # degauss.data.decimation for the run
                                   # (restored afterwards); None = untouched
+    emf: bool | None = None       # EMF monitor (pickup coil on the
+                                  # USB-6008); None = [emf_monitor] enabled
     extra: dict = field(default_factory=dict)
 
 
 def validate_settings(s):
     """Refusals raise; returns notes (deliberate-looking choices)."""
     notes = []
-    require(s.mode in ("status", "check", "run"), f"bad mode {s.mode!r}")
+    require(s.mode in MODES, f"bad mode {s.mode!r}")
     require(s.port, "the degausser port is required (COMx on Windows; "
                     "[degausser] port in config/lab.toml)")
     lo, hi = DG_FREQ_HARD_HZ
@@ -162,9 +178,6 @@ def validate_settings(s):
         # parallel4 since 2026-08-13 (2026-08-19 review, M5)
         require(s.coil, "a run needs the coil label: the winding cannot be "
                 "recovered later (standing winding: parallel4)")
-        if s.soak < 1.0:
-            notes.append(f"soak {s.soak:g} s leaves the QC no rate anchor -- "
-                         f"taper length will be unverifiable (use >= 1 s)")
         glo, ghi = DG_TAPER_GUIDE_S
         if s.taper < DG_TAPER_FALLBACK_S:
             notes.append(f"taper {s.taper:g} s is below even the "
@@ -235,7 +248,8 @@ def qc_metrics(rows, columns, expected=None):
     Shape checks (monotonic envelope, terminal ~zero, no DC) run on
     drive-phase rows. A bound status column must also show no fault and
     a cooldown; with `expected`, the taper must last the commanded
-    duration (soak anchors the sample rate; bench 08-13 sec 1.1).
+    duration (soak anchors the sample rate, else the fixed cooldown or
+    measuring phase; bench 08-13 sec 1.1).
     Shape alone passes a cut taper (E-1) -- length and fault catch it."""
     if not rows:
         return None
@@ -310,8 +324,11 @@ def qc_metrics(rows, columns, expected=None):
     rate_hz = None
     if si is not None and codes:
         if fault:
-            reasons.append(f"device fault (status {min(codes)}) in the "
-                           f"record -- the unit cut the cycle itself")
+            what = "; ".join(f"{c} {DG_STATUS_TEXT.get(c, 'unknown fault')}"
+                             for c in sorted({c for c in codes if c < 0},
+                                             reverse=True))
+            reasons.append(f"device fault (status {what}) in the record "
+                           f"-- the unit cut the cycle itself")
         if not cooldown_seen:
             reasons.append("no cooldown phase in the record -- the cycle "
                            "did not terminate normally")
@@ -319,8 +336,17 @@ def qc_metrics(rows, columns, expected=None):
         exp_dur = (expected or {}).get("duration")
         n_soak = codes.count(DG_PHASE_CODES["soaking"])
         n_taper = codes.count(DG_PHASE_CODES["running"])
-        if exp_soak and exp_soak > 0 and exp_dur and n_soak >= 8:
+        if exp_soak and exp_soak > 0 and n_soak >= 8:
             rate_hz = n_soak / float(exp_soak)
+        else:
+            # no usable soak (e.g. 0 s): the firmware's own fixed-length
+            # phases give the rate instead
+            for name, secs in DG_FIXED_PHASE_S.items():
+                n = codes.count(DG_PHASE_CODES[name])
+                if n >= 8 * secs:
+                    rate_hz = n / secs
+                    break
+        if rate_hz and exp_dur:
             taper_s = n_taper / rate_hz
             tol = max(0.05 * float(exp_dur), 1.0)
             # DG cannot extend its own taper: a long measurement means
@@ -339,9 +365,10 @@ def qc_metrics(rows, columns, expected=None):
             # never skip silently: an unusable soak anchor once scored a
             # cut cycle PASS (bench 08-14 F-3)
             reasons.append(
-                f"taper length unverifiable -- the commanded soak "
-                f"({exp_soak!r} s) gives the QC no usable rate anchor, "
-                f"so the cut-short gate did not run")
+                f"taper length unverifiable -- neither the commanded soak "
+                f"({exp_soak!r} s) nor the measuring/cooldown phases give "
+                f"the QC a usable rate anchor, so the cut-short gate did "
+                f"not run")
     elif expected is not None:
         reasons.append("cycle phases absent from the stream -- taper "
                        "length unverifiable")
@@ -350,6 +377,7 @@ def qc_metrics(rows, columns, expected=None):
                    i_peak=peak, monotonic_frac=round(monotonic_frac, 3),
                    terminal_frac=round(terminal_frac, 4),
                    dc_frac=round(dc_frac, 4), fault=fault,
+                   fault_codes=sorted({c for c in codes if c < 0}),
                    cooldown_seen=cooldown_seen,
                    stream_rate_hz=(None if rate_hz is None
                                    else round(rate_hz, 1)),
@@ -609,7 +637,9 @@ class DegaussSession:
             "max_amp": s.max_amp, "device": None, "settings_before": None,
             "cycles": [], "warnings": [], "abort": None,
             "outcome": "crashed", "end_reason": None, "t0": None,
+            "emf_monitor": None,
         }
+        self.emf_cfg = None         # set when the EMF monitor is wanted
 
     @property
     def warnings(self):
@@ -644,12 +674,15 @@ class DegaussSession:
                 self.path = os.path.join(self.outdir, "degauss_session.json")
                 self.ctx.say("out", self.outdir)
                 self._live("set_outdir", self.outdir)
+            self._plan_emf()
             self.dg = self.lab.degausser(self.ctx, self.warnings, s.port)
             try:
                 if s.mode == "status":
                     return self.status()
                 if s.mode == "check":
                     return self.check()
+                if s.mode == "watch":
+                    return self.watch()
                 return self.degauss()
             except (KeyboardInterrupt, Stopped):
                 # a mid-cycle interrupt already aborted inside run_cycle;
@@ -670,6 +703,9 @@ class DegaussSession:
                 if self.doc.get("stream_decimation"):
                     self._restore_decimation()
                 self.dg.close()
+                trouble = getattr(self.dg, "tio_trouble", None)
+                if trouble:
+                    self.doc["tio_trouble"] = dict(trouble)
         except (KeyboardInterrupt, Stopped):
             self.ctx.error("interrupted before driving.")
             return 130
@@ -680,6 +716,8 @@ class DegaussSession:
             return e.code
         except Exception as e:
             self.doc["end_reason"] = f"{type(e).__name__}: {e}"
+            # 2026-11-10: an IndexError with no traceback could not be traced
+            self.doc["traceback"] = traceback.format_exc()
             self.ctx.error(f"ERROR[1] {type(e).__name__}: {e}")
             return 1
         finally:
@@ -697,6 +735,113 @@ class DegaussSession:
         self.ctx.ask("Are the endcaps closed (final configuration)?",
                      "safety checklist declined -- nothing driven")
 
+    # -- the optional EMF monitor ----------------------------------------
+
+    def _plan_emf(self):
+        """Decide whether this session records the pickup coil. A bad
+        [emf_monitor] section is a warning, never a refusal: the degauss
+        does not depend on it."""
+        from bfield.devices.emf_monitor import emf_config
+        if self.s.mode not in ("check", "run") or self.outdir is None:
+            return
+        try:
+            cfg = emf_config(self.lab.config)
+        except ConfigError as e:
+            if self.s.emf:
+                self.warn(f"EMF monitor off: {e}")
+            self.doc["emf_monitor"] = {"wanted": bool(self.s.emf),
+                                       "available": False, "reason": str(e)}
+            return
+        wanted = cfg["enabled"] if self.s.emf is None else bool(self.s.emf)
+        self.doc["emf_monitor"] = {"wanted": wanted, "available": None,
+                                   "config": cfg}
+        if wanted:
+            self.emf_cfg = cfg
+            self.ctx.say("emf", f"EMF monitor on: {cfg['device']}/"
+                                f"{cfg['channel']}, {cfg['fs_hz']:g} S/s, "
+                                f"+/-{cfg['vrange_V']:g} V, "
+                                f"{cfg['pickup_turns']} turn(s)")
+
+    def _emf_start(self, idx):
+        """An EmfMonitor already sampling, or None (off, or the card is
+        not there -- said once, then skipped for the session)."""
+        if self.emf_cfg is None:
+            return None
+        from bfield.devices.emf_monitor import open_emf_monitor
+        try:
+            mon = open_emf_monitor(self.lab, self.emf_cfg,
+                                   os.path.join(self.outdir,
+                                                f"emf_c{idx:02d}.csv"),
+                                   say=self.ctx.say)
+        except Exception as e:
+            mon = None
+            err = f"{type(e).__name__}: {e}"
+        else:
+            if mon.start():
+                self.doc["emf_monitor"]["available"] = True
+                return mon
+            err = mon.error
+        self.doc["emf_monitor"].update(available=False, reason=err)
+        self.emf_cfg = None
+        self.warn(f"EMF monitor unavailable ({err}) -- the degauss carries "
+                  f"on without it")
+        return None
+
+    def _emf_stop(self, mon, rec, idx):
+        """Finish the pickup record into rec["emf"]. Never raises."""
+        if mon is None:
+            return
+        try:
+            em = mon.stop()
+        except Exception as e:
+            em = {"file": None, "error": f"{type(e).__name__}: {e}"}
+        rec["emf"] = em
+        self._live_emf(mon)
+        if em.get("error"):
+            self.warn(f"cycle {idx}: EMF monitor: {em['error']} (the "
+                      f"degauss itself is unaffected)")
+        if em.get("file"):
+            self.ctx.say(f"cycle {idx}", f"EMF monitor: {em['file']}, "
+                         f"{em.get('seconds')} s, peak {em.get('peak_V')} V")
+        if (em.get("rail_fraction") or 0) >= 0.98:
+            self.warn(f"cycle {idx}: the pickup EMF reached the "
+                      f"+/-{em.get('vrange_V')} V range -- clipped; raise "
+                      f"[emf_monitor] vrange_V or use fewer turns")
+
+    def _live_emf(self, mon):
+        """New pickup samples to the live display, if both exist."""
+        if mon is None or self.live is None:
+            return
+        try:
+            t, v = mon.new_samples()
+        except Exception:
+            return
+        if len(t):
+            self._live("emf", t, v)
+
+    def _emf_compare(self, idx, rec):
+        """emf_compare_cNN.png/.csv: the pickup flux against the drive
+        coil's, drawn by a child process after the cycle (as the stream
+        figure). Never raises; returns the PNG name or None."""
+        if not (rec.get("emf") or {}).get("file") or not rec.get("stream_csv"):
+            return None
+        import sys
+        self.write()        # the child reads this cycle's record
+        name = f"emf_compare_c{idx:02d}.png"
+        try:
+            self._run_child(
+                [sys.executable, "-m", "bfield.analysis.emf", self.outdir,
+                 "--cycle", str(idx)],
+                os.path.join(self.outdir, name))
+        except Exception as e:
+            self.warn(f"cycle {idx}: EMF comparison not drawn "
+                      f"({type(e).__name__}: {e}); draw it later with "
+                      f"python -m bfield.analysis.emf <run folder> "
+                      f"--cycle {idx}")
+            return None
+        self.ctx.say(f"cycle {idx}", f"EMF comparison: {name}")
+        return name
+
     def _make_outdir(self):
         if self.s.mode == "status" and self.s.outdir is None:
             return None
@@ -704,8 +849,9 @@ class DegaussSession:
             if self.s.outdir is None and self.lab.dated:
                 # the dated run folder is the session folder itself
                 return self.lab.new_run_dir(
-                    self.s.name or ("DegaussCheck" if self.s.mode == "check"
-                                    else "Degauss"))
+                    self.s.name or {"check": "DegaussCheck",
+                                    "watch": "DegaussWatch"}.get(
+                                        self.s.mode, "Degauss"))
             parent = self.s.outdir or self.lab.bucket("degauss")
             os.makedirs(parent, exist_ok=True)
             return stamped_dir(parent, "dg")
@@ -738,6 +884,10 @@ class DegaussSession:
             self.ctx.say("status", "waveform stream settings (degauss.data.*):")
             for key, value in stream.items():
                 self.ctx.say("status", f"  degauss.data.{key:<11} = {value}")
+        busy = self._busy_phase()
+        if busy is not None:
+            self.ctx.say("status", f"the unit is MID-CYCLE: {busy}. Mode = "
+                                   f"watch follows it (Stop there aborts it)")
         cur = wave.get("current")
         if cur is not None and cur > self.s.max_amp:
             # bench D-7: the unit once arrived holding 5 A against a
@@ -746,6 +896,7 @@ class DegaussSession:
                                    f"is above max_amp {self.s.max_amp:g} A "
                                    f"-- the front panel would drive it, this "
                                    f"program would refuse it")
+        self.doc["running"] = busy
         self.doc["outcome"] = "completed"
         self.doc["end_reason"] = "status dump"
         self.status_result = {"device": info, "waveform": wave}
@@ -800,9 +951,35 @@ class DegaussSession:
             self.warn(f"could not put degauss.data.decimation back to "
                       f"{before} ({e}) -- set it with --status / the VI")
 
+    def _busy_phase(self):
+        """None when the unit reads idle or its status is unreadable;
+        otherwise what it is doing, e.g. 'taper (status 7)'."""
+        st = self.dg.status()
+        if st is None:
+            self.ctx.say("status", "cycle state unknown: status unreadable")
+            return None
+        if status_is_idle(st):
+            self.ctx.say("status", "the unit is idle (no cycle running)")
+            return None
+        return fmt_status(st)
+
+    def _refuse_if_running(self):
+        """Never trigger into a running cycle (2026-11-10: the GUI died
+        mid-cycle, the next run triggered into it; its abort was acked
+        but the unit stayed busy)."""
+        busy = self._busy_phase()
+        if busy is not None:
+            self.doc["running"] = busy
+            raise DgError(f"the DG is already running a cycle ({busy}), "
+                          f"probably one started before the program "
+                          f"closed -- nothing triggered. Use Mode = watch "
+                          f"to follow it to idle (Stop there aborts it), or "
+                          f"wait for the unit to finish")
+
     def _connect_for_drive(self):
         info = self.dg.connect()
         self.doc["device"] = info
+        self._refuse_if_running()
         self.doc["settings_before"] = self.dg.get_waveform()
         stream = self._stream_settings()
         if stream is not None:
@@ -928,6 +1105,86 @@ class DegaussSession:
                            f"degauss cycle before any measurement.")
         return 30
 
+    def watch(self):
+        """Follow a cycle that is already running (nothing triggered)
+        until the unit reads idle; the stream is saved like a cycle's.
+        Stop / Abort goes through run()'s handler: degauss.abort."""
+        dg = self.dg
+        info = dg.connect()
+        self.doc["device"] = info
+        wave = dg.get_waveform()
+        self.doc["settings_before"] = wave
+        busy = self._busy_phase()
+        self.doc["running"] = busy
+        if busy is None:
+            self.doc["outcome"] = "completed"
+            self.doc["end_reason"] = "nothing running"
+            self.ctx.say("watch", "no cycle to follow")
+            return 0
+        rec = {"index": 1, "watched": True, "found": busy,
+               "requested": wave, "start": clock.iso_now(), "end": None,
+               "status_polled": [], "status_timeline": None,
+               "stream_csv": None, "figure": None, "n_rows": 0,
+               "outcome": "watching",
+               "pc_clock": {"arrivals": [], "rpc_ms": []}}
+        self.doc["cycles"].append(rec)
+        self.write()
+        self.ctx.say("watch", f"following a cycle already running ({busy}); "
+                              f"its start was not seen, so no taper QC. Stop "
+                              f"ABORTS it.")
+        known = all(wave.get(k) is not None for k in ("soaktime", "duration"))
+        plan = (dg_cycle_plan_s(wave["soaktime"], wave["duration"]) if known
+                else DG_TAPER_HARD_S[1])
+        deadline = (clock.monotonic() + plan * DG_WATCHDOG_FACTOR
+                    + DG_WATCHDOG_PAD_S)
+        self._live("start_cycle", 1, f"watching a running cycle ({busy})",
+                   "watched cycle")
+        rows = []
+        t0 = clock.monotonic()
+        last = object()
+        try:
+            while True:
+                self.ctx.check_stop()
+                st = dg.status()
+                if st != last:
+                    rec["status_polled"].append([clock.iso_now(), st])
+                    last = st
+                    if st is not None:
+                        self.ctx.say("watch", f"status: {fmt_status(st)}")
+                dg.read_rows(rows)
+                rec["pc_clock"]["arrivals"].append(
+                    [round(clock.monotonic() - t0, 3), len(rows)])
+                self._live("update", rows, dg.columns)
+                self.ctx.progress(None, "watching the degausser")
+                if st is not None and status_is_idle(st):
+                    break
+                if clock.monotonic() > deadline:
+                    raise DgError("watchdog: the watched cycle was still "
+                                  "running past its time plan")
+                self._sleep(dg.poll_sleep_s())
+            dg.read_rows(rows)
+        except BaseException:
+            # Stop: run() sends the abort; keep what was seen first
+            rec["n_rows"] = len(rows)
+            with contextlib.suppress(OSError):
+                rec["stream_csv"] = write_stream_csv(self.outdir, 1, rows,
+                                                     dg.columns)
+            raise
+        rec["end"] = clock.iso_now()
+        rec["n_rows"] = len(rows)
+        rec["stream_csv"] = write_stream_csv(self.outdir, 1, rows, dg.columns)
+        rec["status_timeline"] = phase_timeline(
+            rows, dg.columns, arrivals=rec["pc_clock"]["arrivals"])
+        rec["outcome"] = "watched-to-idle"
+        rec["figure"] = self._save_figure(1, rows, dg.columns, rec)
+        self._live("end_cycle", rec)
+        self.doc["outcome"] = "completed"
+        self.doc["end_reason"] = "watched cycle reached idle"
+        self.ctx.say("done", "the unit is idle. The cycle was only watched "
+                             "from part-way, so its taper is not verified: "
+                             "redo the degauss before trusting the walls.")
+        return 0
+
     # -- one cycle ------------------------------------------------------
 
     def _stop_and_report(self, rec, idx, rows):
@@ -1007,11 +1264,17 @@ class DegaussSession:
         # caller-owned rows: whatever was drained before an exception
         # survives, so an aborted cycle keeps its partial waveform (E-3)
         rows = []
+        emf = self._emf_start(idx)
         # every exit that is not a confirmed completion must attempt
         # abort; trigger() stays inside the try (a timed-out RPC may fire)
         try:
             rec["trigger"] = clock.iso_now()
+            if emf is not None:
+                emf.mark_trigger()
             dg.trigger()
+            # a record on disk even if the process dies mid-cycle
+            # (2026-11-10: 002 left an empty folder)
+            self.write()
             t_start = clock.monotonic()
             deadline = (t_start + plan * DG_WATCHDOG_FACTOR
                         + DG_WATCHDOG_PAD_S)
@@ -1039,6 +1302,7 @@ class DegaussSession:
                                    else round(rtt * 1000.0, 1)])
                 t_draw = clock.monotonic()
                 self._live("update", rows, dg.columns)
+                self._live_emf(emf)
                 # drawing time comes out of the poll wait, so the stream
                 # drain keeps its original pace (STREAM_POLL_ROWS per poll)
                 drawn_s = clock.monotonic() - t_draw
@@ -1059,8 +1323,10 @@ class DegaussSession:
             self._live("update", rows, dg.columns)
         except BaseException:
             self._stop_and_report(rec, idx, rows)
+            self._emf_stop(emf, rec, idx)
             raise
         rec["end"] = clock.iso_now()
+        self._emf_stop(emf, rec, idx)
         rec["n_rows"] = len(rows)
         # most rows waiting in tio's 1000-row queue at one poll
         rec["stream_queue_peak"] = getattr(dg, "queue_peak", None)
@@ -1085,12 +1351,15 @@ class DegaussSession:
             self.warn(f"cycle {idx} QC flagged: "
                       f"{'; '.join(rec['qc']['reasons'])}")
             if rec["qc"].get("fault"):
-                self.warn(f"cycle {idx}: the DG cut this cycle itself (fault "
-                          f"code in the stream, taper "
+                what = "; ".join(
+                    f"{c} = {DG_STATUS_TEXT.get(c, 'unknown fault')}"
+                    for c in rec["qc"].get("fault_codes") or []
+                ) or "a fault code"
+                self.warn(f"cycle {idx}: the DG cut this cycle itself "
+                          f"({what}; taper "
                           f"{rec['qc'].get('taper_measured_s')} s of "
                           f"{wave['duration']:g} s) -- keep the stream CSV "
-                          f"for the vendor; mechanism deliberately not "
-                          f"guessed here")
+                          f"for the vendor")
         i_peak = (rec["qc"] or {}).get("i_peak")
         if i_peak is not None and float(i_peak) < QC_PEAK_FRAC * amp:
             self.warn(f"cycle {idx}: drive peaked at {i_peak:.2f} A vs the "
@@ -1099,6 +1368,7 @@ class DegaussSession:
                       f"probably limited the drive; lower the amplitude or "
                       f"use a 5 Hz pass")
         rec["figure"] = self._save_figure(idx, rows, dg.columns, rec)
+        rec["emf_compare"] = self._emf_compare(idx, rec)
         self._live("end_cycle", rec)
         return rec, rows
 
@@ -1149,26 +1419,32 @@ class DegaussSession:
                 os.path.join(self.outdir, os.path.basename(csv_name)), png,
                 (rec.get("qc") or {}).get("stream_rate_hz"),
                 cycle_title(rec, self.s.coil, os.path.basename(self.outdir)))
-            proc = subprocess.Popen(
-                cmd, cwd=PROJECT_DIR, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            t_end = time.monotonic() + FIGURE_TIMEOUT_S     # real seconds
-            while proc.poll() is None:
-                if time.monotonic() > t_end:
-                    proc.kill()
-                    raise TimeoutError(f"no figure after {FIGURE_TIMEOUT_S:g} s")
-                self._sleep(0.1)        # keeps a live window responsive
-            out = (proc.stdout.read() or b"").decode("utf-8", "replace")
-            if proc.returncode != 0 or not os.path.exists(png):
-                tail = out.strip().splitlines()[-1:] or ["no output"]
-                raise RuntimeError(f"exit {proc.returncode}: {tail[0]}")
+            self._run_child(cmd, png)
             return name
         except Exception as e:
             self.warn(f"cycle {idx}: waveform figure not saved "
                       f"({type(e).__name__}: {e}); draw it later with "
                       f"python -m bfield.analysis.dg_waveform <stream csv>")
             return None
+
+    def _run_child(self, cmd, png):
+        """Run a figure-drawing child process to completion (its own
+        interpreter lock, so tio's serial thread is never starved);
+        raises unless it exits 0 and `png` exists."""
+        proc = subprocess.Popen(
+            cmd, cwd=PROJECT_DIR, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        t_end = time.monotonic() + FIGURE_TIMEOUT_S     # real seconds
+        while proc.poll() is None:
+            if time.monotonic() > t_end:
+                proc.kill()
+                raise TimeoutError(f"no figure after {FIGURE_TIMEOUT_S:g} s")
+            self._sleep(0.1)        # keeps a live window responsive
+        out = (proc.stdout.read() or b"").decode("utf-8", "replace")
+        if proc.returncode != 0 or not os.path.exists(png):
+            tail = out.strip().splitlines()[-1:] or ["no output"]
+            raise RuntimeError(f"exit {proc.returncode}: {tail[0]}")
 
 
 def run_degauss(ctx, lab, settings):

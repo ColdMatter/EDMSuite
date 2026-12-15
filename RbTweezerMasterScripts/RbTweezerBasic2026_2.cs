@@ -14,7 +14,7 @@ public class Patterns : MOTMasterScript
         Parameters = new Dictionary<string, object>();
 
         // General
-        Parameters["PatternLength"] = 55000;
+        Parameters["PatternLength"] = 80000;
         Parameters["TCLBlockStart"] = 0;
         Parameters["tScanCount"] = 0;
         Parameters["BackgroundDrop"] = 0;
@@ -84,11 +84,11 @@ public class Patterns : MOTMasterScript
 
         // Timing
         Parameters["tMOTLoadingStart"] = 10;
-        Parameters["tMOTLoadingDuration"] = 30000;
+        Parameters["tMOTLoadingDuration"] = 50000;
         Parameters["tMOTCompressionDuration"] = 1;
         Parameters["tMolassesDuration"] = 10000;
         Parameters["tDelay1"] = 1000;
-        Parameters["tDelay2"] = 800;
+        Parameters["tDelay2"] = 5000;
         Parameters["tMOTExposure"] = 1000;
         Parameters["tTweezerExposure1"] = 5000;
         Parameters["tTweezerExposure2"] = 5000;
@@ -152,7 +152,7 @@ public class Patterns : MOTMasterScript
         // Imaging 2
         p.Pulse(Img2Start, 0, (int)Parameters["tTweezerExposure2"], "tCoolSwitch"); 
         p.Pulse(Img2Start, 0, (int)Parameters["tTweezerExposure2"], "tRepSwitch"); 
-        //p.Pulse(Img2Start, 0, (int)Parameters["tTweezerExposure2"], "tHamCamTrig");         // Tweezer imaging trigger - final image
+        p.Pulse(Img2Start, 0, (int)Parameters["tTweezerExposure2"], "tHamCamTrig");         // Tweezer imaging trigger - final image
 
         // END
         p.AddEdge("tCoolSwitch", End, true);
@@ -270,8 +270,9 @@ public class Patterns : MOTMasterScript
         p.AddAnalogValue("tTweezerVCO", MOTCompressionStart, (double)Parameters["tTweezerLoadVCO"]);
         p.AddAnalogValue("tTweezerVCO", Img1Start, (double)Parameters["tTweezerImgVCO"]); // Shift tweezer power to imaging power for consistent AC Stark shift
         p.AddAnalogValue("tTweezerVCA", MOTLoadingStart, (double)Parameters["tTweezerSetVVA0"]);
-        p.AddLinearRamp("tTweezerVCA", Img2Start - 2500, 2500, (double)Parameters["tTweezerSetVVA1"]);
-        p.AddAnalogValue("tTweezerVCA", End, (double)Parameters["tTweezerSetVVA0"]);
+        p.AddAnalogValue("tTweezerVCA", Img1Start, (double)Parameters["tTweezerSetVVA1"]);
+        p.AddAnalogValue("tTweezerVCA", End, 0.0);
+        
 
         //// D2 Light End ////
         p.AddAnalogValue("tRbCoolVCO", End, (double)Parameters["tMOTLoadCoolVCO"]);

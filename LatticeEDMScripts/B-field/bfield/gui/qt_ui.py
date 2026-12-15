@@ -70,6 +70,9 @@ class DgBridge:
         self.sent = len(rows)
         self.bridge.degauss.emit("rows", (new, list(columns or [])))
 
+    def emf(self, t, v):
+        self.bridge.degauss.emit("emf", (t, v))
+
     def end_cycle(self, rec):
         self.bridge.degauss.emit("end", {
             "outcome": rec.get("outcome"),

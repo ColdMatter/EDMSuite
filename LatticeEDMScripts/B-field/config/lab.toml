@@ -61,6 +61,39 @@ max_amp_A = 8.0         # vendor recipe = unit firmware cap
 # the standing winding since 2026-08-13
 winding = "parallel"
 
+[emf_monitor]
+# A free pickup coil on the shield, read by the USB-6008 during degauss
+# cycles: a second measurement of the wall flux beside the drive coil's
+# V - R*I (bfield/devices/emf_monitor.py, python -m bfield.analysis.emf).
+# Optional: a missing card is reported and the degauss carries on.
+# --emf / --no-emf and the GUI box override `enabled` per run.
+enabled = false
+device = "Dev2"          # the USB-6008's NI MAX name
+channel = "ai0"          # differential: ai0+ / ai4-
+vrange_V = 10.0          # +/- V: 1, 2, 5, 10 or 20
+fs_hz = 2000.0           # <= 10 kS/s; 100 samples per period at 20 Hz
+pickup_turns = 1
+tail_s = 2.0             # keep recording this long after the cycle ends
+
+[pressure]
+# Leybold ITR90 (Ionivac) gauges: their 0-10 V analog outputs on the
+# USB-6008, p = 10^((U - 7.75)/0.75) mbar. The GUI's Pressure tab reads
+# them continuously and appends a mean every interval_s to
+# <data_root>/<Mon YYYY>/<DD>/pressure_<start date_time>.csv, one file
+# per recording (Start to Stop, any length). While it runs it owns
+# the USB-6008; the EMF monitor shares its task during degauss cycles,
+# so the log has no gap (bfield/devices/usb6008_service.py).
+device = "Dev2"
+vrange_V = 10.0          # +/- V for the gauge inputs (ITR90: 0-10 V)
+fs_hz = 100.0            # per input between degauss cycles
+interval_s = 10.0
+autostart = false        # start with the GUI
+# type: "itr90" (Leybold ITR90, logged in mbar; the default) or
+# "ion_pump" (Varian MiniVac 9290290 current output, 1 V = 1 mA,
+# logged as current only). The GUI can change count, type and input.
+gauges = [{name = "Gauge1", input = "ai1", type = "itr90"},
+          {name = "Gauge2", input = "ai2", type = "itr90"}]
+
 [scope]
 # Tektronix TBS1052B-EDU carries the S(f) drive current. Empty = the one
 # USB instrument VISA finds (refused if there are several).

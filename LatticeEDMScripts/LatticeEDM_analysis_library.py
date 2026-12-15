@@ -2035,6 +2035,22 @@ def FitModel(Model, x, y, p0, Variables, sigma=None, absolute_sigma=False):
     return {"Variables": Variables, "best fit": np.asarray(fit), "error": np.asarray(err),
             "ok": ok, "message": message}
 
+def FourShotGatedOnOff(Arrays, SigStart, SigEnd, YAGOnDetector=0, YAGOffDetector=1):
+    """As GatedOnOff, for a 4-shot scan: the background of each shot is its
+    YAG Off shot in the same gate (YAG On and Off saved as detectors
+    YAGOnDetector and YAGOffDetector), instead of a background gate. Gated
+    TOFs in ms.V, averaged over the shots of each point, with standard errors,
+    and the On/Off ratio."""
+    Tconv = ScanTconv(Arrays)
+    Result = {}
+    for shot in ["on", "off"]:
+        TOFs = DetectorTOFs(Arrays, shot, YAGOnDetector) - DetectorTOFs(Arrays, shot, YAGOffDetector)
+        Gated = GatedShots(TOFs, Arrays["time " + shot], SigStart, SigEnd, Tconv=Tconv)
+        Result[shot], Result[shot + " err"] = MeanAndSEM(Gated, axis=1)
+    Result["ratio"], Result["ratio err"] = RatioWithError(Result["on"], Result["on err"],
+                                                          Result["off"], Result["off err"])
+    return Result
+
 def FitDecay(x, y, p0, sigma=None, absolute_sigma=False):
     """Exponential decay fit (tools.exp_decay: amplitude, lifetime, offset).
     "ok" is False if the fit failed or the lifetime error isn't smaller than
@@ -2121,12 +2137,34 @@ def SetpointScanAxis(Arrays, fTHz, Mode="auto", TCLcal=None, TCLcalerr=None, Man
         raise ValueError("Unknown x axis mode " + str(Mode))
     return Axis
 
-def SetpointScanCurves(Arrays, Axis, SigStart, SigEnd, BkgStart, BkgEnd, detector=0):
+def GatedOnOnly(Arrays, SigStart, SigEnd, BkgStart, BkgEnd, detector=0):
+    """As GatedOnOff, but from the On shots alone, for scans with no Off shots
+    (or Off shots to leave out): "on" and "on err" as GatedOnOff, "off" and
+    "off err" NaN, and "ratio"/"ratio err" the gated On signal itself (ms.V)
+    so it takes the place of the On/Off ratio in the setpoint analysis."""
+    Gated = GatedShots(DetectorTOFs(Arrays, "on", detector), Arrays["time on"],
+                       SigStart, SigEnd, BkgStart, BkgEnd, ScanTconv(Arrays))
+    Result = {}
+    Result["on"], Result["on err"] = MeanAndSEM(Gated, axis=1)
+    Result["off"] = np.full_like(Result["on"], np.nan)
+    Result["off err"] = np.full_like(Result["on"], np.nan)
+    Result["ratio"], Result["ratio err"] = Result["on"].copy(), Result["on err"].copy()
+    return Result
+
+def SetpointScanCurves(Arrays, Axis, SigStart, SigEnd, BkgStart, BkgEnd, detector=0, IgnoreOff=False):
     """Gated On/Off TOFs of a setpoint scan and their ratio, sorted by the scan
     parameter (up-down scans run alternate passes in decreasing order).
     "X" is the WM reading (THz) in WM mode and the scan parameter otherwise,
-    as X_f_THz in setpointScan_batch_SL.py."""
-    Gated = GatedOnOff(Arrays, SigStart, SigEnd, BkgStart, BkgEnd, detector)
+    as X_f_THz in setpointScan_batch_SL.py.
+    IgnoreOff: use the On shots only (GatedOnOnly), so "ratio" is the gated
+    On signal - for scans with no Off shots (nothing switched off)."""
+    if IgnoreOff:
+        Gated = GatedOnOnly(Arrays, SigStart, SigEnd, BkgStart, BkgEnd, detector)
+    else:
+        if Arrays["off"] is None:
+            raise ValueError("This scan has no Off shots - use IgnoreOff=True ('Ignore Off shots' "
+                             "in the GUI) to analyse the On shots alone")
+        Gated = GatedOnOff(Arrays, SigStart, SigEnd, BkgStart, BkgEnd, detector)
     ScanParams = Arrays["scan params"]
     order = np.argsort(ScanParams, kind='stable')
     Curves = {key: np.asarray(Gated[key])[order] for key in Gated}
@@ -2203,12 +2241,15 @@ def GaussianPeakFit(X, Y, Yerr=None):
 def FourShotGated(Arrays, SigStart, SigEnd, YAGOnDetector=0, YAGOffDetector=1):
     """Gated TOFs of a 4-shot scan at each scan point, slowing On and Off:
     the YAG Off shot is subtracted from the YAG On shot (saved as detectors 0
-    and 1), summed over the gate (not converted to ms.V, as
-    GetGatedAvgCounts4Shot) and averaged over the shots of the point."""
+    and 1), integrated over the gate in ms.V (sum of the samples times the
+    sample period in ms, ScanTconv) and averaged over the shots of the point.
+    GetGatedAvgCounts4Shot gives the plain sum (V x samples), i.e. this
+    divided by ScanTconv."""
+    Tconv = ScanTconv(Arrays)
     Result = {}
     for shot in ["on", "off"]:
         TOFs = DetectorTOFs(Arrays, shot, YAGOnDetector) - DetectorTOFs(Arrays, shot, YAGOffDetector)
-        Gated = GatedShots(TOFs, Arrays["time " + shot], SigStart, SigEnd)
+        Gated = GatedShots(TOFs, Arrays["time " + shot], SigStart, SigEnd, Tconv=Tconv)
         Result[shot], Result[shot + " err"] = MeanAndSEM(Gated, axis=1)
     return Result
 
@@ -2316,10 +2357,11 @@ def FitSlowingOnOff(x, OnMeanCounts, OffMeanCounts, InVolts, FromSetpoint=False,
                                            sigma=np.abs(OffErr/fitOff[0]) if Weighted else None,
                                            absolute_sigma=Weighted)
         return (fitOff, NormOn, NormOff, fitOnNorm, np.sqrt(np.diag(covOnNorm)),
-                fitOffNorm, np.sqrt(np.diag(covOffNorm)))
+                fitOffNorm, np.sqrt(np.diag(covOffNorm)),
+                (fitOn, np.sqrt(np.diag(covOn)), np.sqrt(np.diag(covOff))))
 
     try:
-        fitOff, NormOn, NormOff, fitOnNorm, errOnNorm, fitOffNorm, errOffNorm =\
+        fitOff, NormOn, NormOff, fitOnNorm, errOnNorm, fitOffNorm, errOffNorm, raw =\
             FitAll([200., peakOn, width0, 100.], [200., peakOff, width0, 100.],
                    lambda fitOff: [0.2, peakOn, width0, 0.],
                    lambda fitOff: [0.2, peakOff, width0, 0.])
@@ -2330,7 +2372,7 @@ def FitSlowingOnOff(x, OnMeanCounts, OffMeanCounts, InVolts, FromSetpoint=False,
         print("retrying with the manual initial guess")
         p0On, p0Off = ManualP0["On"], ManualP0["Off"]
         try:
-            fitOff, NormOn, NormOff, fitOnNorm, errOnNorm, fitOffNorm, errOffNorm =\
+            fitOff, NormOn, NormOff, fitOnNorm, errOnNorm, fitOffNorm, errOffNorm, raw =\
                 FitAll(p0On, p0Off,
                        lambda fitOff: [p0On[0]/fitOff[0], p0On[1], p0On[2], 0.],
                        lambda fitOff: [p0Off[0]/fitOff[0], p0Off[1], p0Off[2], 0.])
@@ -2358,6 +2400,9 @@ def FitSlowingOnOff(x, OnMeanCounts, OffMeanCounts, InVolts, FromSetpoint=False,
     Variables = ["amplitude", "mean", "FWHM", "offset"]
     return {"fit ON": {"Variables": Variables, "best fit": fitOnNorm, "error": errOnNorm},
             "fit OFF": {"Variables": Variables, "best fit": fitOffNorm, "error": errOffNorm},
+            # the first fits, to the gated TOFs before normalising
+            "raw fit ON": {"Variables": Variables, "best fit": raw[0], "error": raw[1]},
+            "raw fit OFF": {"Variables": Variables, "best fit": fitOff, "error": raw[2]},
             "peak shift": [peakShift, peakShifterr],
             "x": x, "x unit": xunit, "shift unit": shiftUnit, "weighted": Weighted,
             "norm On": NormOn, "norm Off": NormOff,

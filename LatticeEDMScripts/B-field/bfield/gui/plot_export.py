@@ -25,10 +25,15 @@ DEFAULT_LINE_WIDTH = 2.0
 DEFAULT_FONT_PT = 11
 
 
-def legend_outside(plot_widget):
-    """The plot's legend in its own column right of the axes, so it hides
-    no trace however many there are. Curves added with a name land in it
-    as with addLegend(), and exports and copies include it."""
+LEGEND_BOTTOM_COLUMNS = 4
+
+
+def legend_outside(plot_widget, where="right"):
+    """The plot's legend outside the axes, so it hides no trace however
+    many there are: in its own column to the right (default), or in rows
+    under the plot (where="bottom", LEGEND_BOTTOM_COLUMNS entries per
+    row; the plot keeps its full width). Curves added with a name land in
+    it as with addLegend(), and exports and copies include it."""
     import pyqtgraph as pg
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QSizePolicy
@@ -45,11 +50,19 @@ def legend_outside(plot_widget):
             ev.ignore()          # it lives in the layout, not on the view
 
     item = plot_widget.plotItem
-    legend = SideLegend(offset=None)
+    if where not in ("right", "bottom"):
+        raise ValueError(f"legend where={where!r}: right or bottom")
+    bottom = where == "bottom"
+    legend = SideLegend(offset=None,
+                        colCount=LEGEND_BOTTOM_COLUMNS if bottom else 1)
     legend.setBrush(pg.mkBrush(255, 255, 255, 220))
     legend.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-    item.layout.addItem(legend, 2, 3)        # row of the view, past the
-    item.layout.setAlignment(legend, Qt.AlignTop)   # right axis
+    if bottom:
+        item.layout.addItem(legend, 4, 1)    # under the bottom axis,
+        item.layout.setAlignment(legend, Qt.AlignHCenter)  # view column
+    else:
+        item.layout.addItem(legend, 2, 3)    # row of the view, past the
+        item.layout.setAlignment(legend, Qt.AlignTop)   # right axis
     item.legend = legend
     return legend
 

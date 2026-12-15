@@ -113,14 +113,15 @@ def test_calib_silence_warns_or_refuses(sim_lab, tmp_path):
     assert QZFMSession(ctx, lab, p2).setup() == 13
 
 
-def test_settle_watches_then_zeroes(sim_lab, tmp_path):
+def test_settle_comes_after_zero_and_calibrate(sim_lab, tmp_path):
     ctx, lab = sim_lab(60.0)
     heads_on(lab)
     p = plan(lab, tmp_path, "settle", device_name=TWO, settle=120)
     assert QZFMSession(ctx, lab, p).setup() == 0
     doc = ledger(p)
     steps = [r["step"] for r in doc["setup"]["steps"]]
-    assert steps.index("settle") == steps.index("field zero") - 1
+    assert (steps.index("field zero") < steps.index("calibrate")
+            < steps.index("settle") == steps.index("guard record") - 1)
     settle = doc["setup"]["settle"]
     assert settle["fault"] is None and settle["reads"] >= 4
     rows = open(os.path.join(p.outdir, "settle_house.csv")).read().split()
@@ -158,6 +159,26 @@ def test_standby_confirms_dark(sim_lab, tmp_path):
     assert QZFMSession(ctx, lab, p).standby() == 0
     doc = ledger(p, "qzfm_standby_session.json")
     assert all(s["dark_confirmed"] for s in doc["standby"].values())
+
+
+def test_set_sync_applies_roles_and_watches(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    heads_on(lab)
+    p = plan(lab, tmp_path, "sync", device_name=TWO)
+    assert QZFMSession(ctx, lab, p).set_sync() == 0
+    doc = ledger(p, "qzfm_sync_session.json")
+    assert sorted(doc["setup"]["sync_roles"].values()) == ["master", "slave"]
+    watch = doc["setup"]["set_sync"]
+    assert set(watch["before"]) == set(watch["after"]) == {"s1", "s2"}
+    assert all(s["laser_lock"] for s in watch["after"].values())
+
+
+def test_set_sync_needs_two_sensors(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    heads_on(lab)
+    p = plan(lab, tmp_path, "sync1", device_name="A10QHMQMA")
+    assert QZFMSession(ctx, lab, p).set_sync() != 0
+    assert "two or more" in ledger(p, "qzfm_sync_session.json")["outcome"]
 
 
 def test_stop_during_record_keeps_the_meta(sim_lab, tmp_path):

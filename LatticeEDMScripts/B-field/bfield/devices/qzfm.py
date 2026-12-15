@@ -25,7 +25,7 @@ from bfield import clock
 from bfield.constants import (CAL_FACTOR_MAX, CAL_FACTOR_MIN, COMP_ABORT_PT)
 from bfield.devices.watchdog import run_with_watchdog
 from bfield.errors import (ConfigError, LinkTimeout, PortBusyError,
-                           PortLostError, SensorAbort, SensorError)
+                           PortLostError, SensorAbort, SensorError, Stopped)
 
 # every timeout exists because the QZFM package blocks without one
 SERIAL_TIMEOUT_S = 2.0         # pyserial read timeout, set right after connect
@@ -106,6 +106,32 @@ def frame_is_blank(s):
 
 # the QZFM protocol is ASCII; anything above 0x7f is line noise
 _HIGH_BYTES = bytes.maketrans(bytes(range(0x80, 0x100)), b"?" * 128)
+# LED4 (field zeroed) as the sensor last reported it. The vendor's
+# update_status sets every LED missing from one read to False; the
+# physical LED4 stays lit after a zero while the GUI dot went green only
+# for the zero's final check (2026-11-05), so the sensor apparently does
+# not repeat its LED4 line in every read. Track the last |4x code seen.
+_LED4_CODE = re.compile(rb"\|4([01])")
+# The modulation-master LED line (|50 / |51) exactly as it came off the
+# wire. The flag never matched the commanded roles in Nov 2026 and a
+# missing line reads as "not master", so setup prints these raw lines.
+_MASTER_CODE = re.compile(rb"\|5[^\r\n|~]*")
+MASTER_CODES_KEEP = 50
+
+# TEST 2026-11-26: with 113 (master) / 114 (slave) per QuSpin's email,
+# the |5 LED read back inverted on 013/014/016 (slaves |51, master |50)
+# and S1 (slave) ran away in the field zero. True sends 114 to the master
+# and 113 to the slaves. Set back to False if it doesn't help.
+# 2026-11-27: off -- swapped, S1 still ran away (26/018, 27/001) and the
+# S4 slave ran away with cal 15.9 (27/003).
+SWAP_MODULATION_CMDS = False
+
+
+def modulation_cmd(is_master):
+    """(byte, command number) for the modulation role."""
+    if SWAP_MODULATION_CMDS:
+        is_master = not is_master
+    return (b'q', 113) if is_master else (b'r', 114)
 
 
 def make_reads_decodable(q):
@@ -120,10 +146,21 @@ def make_reads_decodable(q):
     if ser is None or getattr(ser, "_reads_are_ascii", False):
         return
     inner = ser.read
+    ser._led4 = None
+    ser._master_codes = []
 
     def read(size=1):
         data = inner(size)
-        return data.translate(_HIGH_BYTES) if data else data
+        if data:
+            data = data.translate(_HIGH_BYTES)
+            seen = _LED4_CODE.findall(data)
+            if seen:
+                ser._led4 = seen[-1] == b"1"
+            codes = _MASTER_CODE.findall(data)
+            if codes:
+                ser._master_codes.extend(codes)
+                del ser._master_codes[:-MASTER_CODES_KEEP]
+        return data
 
     ser.read = read
     ser._reads_are_ascii = True
@@ -200,7 +237,8 @@ class QZFMSensor:
     def _warn(self, msg):
         self.ctx.warn(msg)
 
-    def _call(self, fn, timeout, desc, heartbeat=None, heartbeat_s=None):
+    def _call(self, fn, timeout, desc, heartbeat=None, heartbeat_s=None,
+              stoppable=False):
         if self.dead:
             raise SensorError(f"serial link is dead ({desc} refused)")
 
@@ -216,8 +254,10 @@ class QZFMSensor:
 
         try:
             return run_with_watchdog(locked, timeout, desc, kill_link,
-                                     heartbeat, heartbeat_s, warn=self._warn)
-        except LinkTimeout:
+                                     heartbeat, heartbeat_s, warn=self._warn,
+                                     stop=(self._stop_requested if stoppable
+                                           else None))
+        except (LinkTimeout, Stopped):
             self.dead = True
             raise
         except Exception as e:
@@ -232,6 +272,11 @@ class QZFMSensor:
                     "module's power, replug the sensor, then check status"
                 ) from e
             raise
+
+    def _stop_requested(self):
+        """The GUI's Abort; a ctx without one (CLI) never stops here."""
+        fn = getattr(self.ctx, "stop_requested", None)
+        return bool(fn()) if fn is not None else False
 
     def connect(self):
         # the package's connect blocks with no read timeout, so watchdog
@@ -299,6 +344,27 @@ class QZFMSensor:
         if ser is not None:
             ser.close()   # failures surface via run_with_watchdog
 
+    def _led4(self, led):
+        """LED4 as last reported (see _LED4_CODE); the vendor's flag when
+        no |4 code has been seen on this link yet."""
+        last = getattr(getattr(self.qzfm, "ser", None), "_led4", None)
+        if last is not None:
+            return bool(last)
+        return bool(led.get("field zeroed (LED4)", False))
+
+    def take_master_codes(self):
+        """The raw |5x lines (modulation-master LED) read on this link
+        since the last call, oldest first, as bytes; then forgets them.
+        Empty when the sensor sent none (the vendor flag then reads
+        False) or the link has no raw-read hook (the simulator)."""
+        ser = getattr(self.qzfm, "ser", None)
+        codes = getattr(ser, "_master_codes", None)
+        if not codes:
+            return []
+        out = list(codes)
+        codes.clear()
+        return out
+
     def _snapshot(self):
         q = self.qzfm
         q.update_status()
@@ -313,7 +379,7 @@ class QZFMSensor:
             "laser_on": bool(led.get("laser on (LED1)", False)),
             "cellT_lock": bool(led.get("cell temp lock (LED2)", False)),
             "laser_lock": bool(led.get("laser lock (LED3)", False)),
-            "zeroed": bool(led.get("field zeroed (LED4)", False)),
+            "zeroed": self._led4(led),
             "master": bool(led.get("is master", False)),
         }
         snap = out
@@ -357,14 +423,25 @@ class QZFMSensor:
             return {"warm_start": True,
                     "skip_reason": "laser lock (LED3) and cell temperature "
                                    "lock (LED2) are already on"}
-        self.ctx.say("setup", "auto start"
+        rebooted = False
+        if not snap["laser_on"] and not force:
+            # a head that dropped dark after a good setup ignored auto
+            # start for 600 s; after a standby it locked in 155 s
+            # (2026-11-13 sensor 2)
+            self.ctx.say("setup", f"{self.display}: laser off -- reboot "
+                                  "before auto start")
+            self.standby()
+            self.ctx.sleep(STANDBY_VERIFY_WAIT_S)
+            rebooted = True
+        self.ctx.say("setup", f"{self.display}: auto start"
                      + (" (forced, already locked)" if force
                         else " (cold: 95-120 s is normal)"))
 
         # wall-clock only: auto_start holds the link lock throughout,
         # so the heartbeat cannot read anything fresh
         def beat(elapsed, remaining):
-            self.ctx.say("setup", f"  auto start {elapsed:.0f} s")
+            self.ctx.say("setup", f"  {self.display}: auto start "
+                                  f"{elapsed:.0f} s")
             self.ctx.progress(min(elapsed / 120.0, 1.0), "auto start")
 
         try:
@@ -372,7 +449,7 @@ class QZFMSensor:
                 lambda: self.qzfm.auto_start(block=True, show=False,
                                              zero_calibrate=False),
                 self.lock_timeout, "auto start",
-                heartbeat=beat, heartbeat_s=BRINGUP_REPORT_S)
+                heartbeat=beat, heartbeat_s=BRINGUP_REPORT_S, stoppable=True)
         except LinkTimeout as e:
             raise LinkTimeout(
                 f"{self.display}: {e}. State at start: laser_on={snap['laser_on']}, "
@@ -399,10 +476,10 @@ class QZFMSensor:
                 f"cellT_err={snap['cellT_err']}, still so after "
                 f"{CELL_RELOCK_S:g} s)")
         if waited > 1.0:
-            self.ctx.say("setup", f"  cell temperature lock came back after "
-                                  f"{waited:.0f} s")
+            self.ctx.say("setup", f"  {self.display}: cell temperature lock "
+                                  f"came back after {waited:.0f} s")
         return {"warm_start": False, "skip_reason": None,
-                "lock_wait_s": waited}
+                "lock_wait_s": waited, "rebooted_first": rebooted}
 
     def standby(self):
         """Serial 'e': reboot to power-on state (laser + heater off)."""
@@ -424,18 +501,35 @@ class QZFMSensor:
         # the package prints one message line here; tolerated
         self._call(lambda: self.qzfm.set_gain(gain), CALL_TIMEOUT_S, "gain")
 
-    def set_master(self, is_master):
-        """Set the modulation clock role, raw bytes on the wire.
+    def set_master(self, is_master, modulation=True):
+        """Set the master/slave role: heater sync, then modulation.
 
-        QuSpin support 2026-08-06: command 78 (b'N') to the master, 73
-        (b'I') to the slave; not in the public command list. Do not
-        switch to the package's set_master (113/114): that pair was
-        measured NOT to fix the two-head calibrate silence. The LED
-        |50/|51 master flag is read back by the caller."""
+        QuSpin support 2026-11: 78 (b'N') / 73 (b'I') set only the
+        HEATER sync master / slave; the modulation master / slave is 113
+        (b'q') / 114 (b'r') (the package's set_master bytes). Until
+        2026-11-20 only 78/73 were sent, so the modulation roles were
+        never set. 78/73 are kept: they removed the slave's sub-Hz sine
+        on 2026-10-15. Raw bytes on the wire for both. The LED |50/|51
+        master flag is read back by the caller. modulation=False sends
+        only 78/73 (the pre-2026-11-20 behaviour; sync "heater-only")."""
+        self.set_heater_sync(is_master)
+        if modulation:
+            self.set_modulation_role(is_master)
+
+    def set_heater_sync(self, is_master):
+        """Heater sync master (command 78, b'N') or slave (73, b'I')."""
         cmd = b'N' if is_master else b'I'
         self._call(lambda: self.qzfm.ser.write(cmd), CALL_TIMEOUT_S,
-                   "modulation " + ("master (command 78)" if is_master
-                                    else "slave (command 73)"))
+                   "heater sync " + ("master (command 78)" if is_master
+                                     else "slave (command 73)"))
+
+    def set_modulation_role(self, is_master):
+        """Modulation master (command 113, b'q') or slave (114, b'r'),
+        unless SWAP_MODULATION_CMDS is set (see modulation_cmd)."""
+        cmd, num = modulation_cmd(is_master)
+        self._call(lambda: self.qzfm.ser.write(cmd), CALL_TIMEOUT_S,
+                   "modulation " + ("master" if is_master else "slave")
+                   + f" (command {num})")
 
     def _zero_begin(self):
         self._call(

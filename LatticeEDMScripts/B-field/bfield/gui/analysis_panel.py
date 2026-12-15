@@ -480,7 +480,7 @@ class AnalysisPanel(QWidget):
         self.plot.setLabel("bottom", "frequency (Hz)")
         self.plot.showGrid(x=True, y=True, alpha=0.3)
         self.plot.setMinimumHeight(60)
-        legend_outside(self.plot)
+        legend_outside(self.plot, where="bottom")
         from PySide6.QtWidgets import QTextBrowser
         vsplit = QSplitter(Qt.Vertical)
         vsplit.addWidget(self.plot)

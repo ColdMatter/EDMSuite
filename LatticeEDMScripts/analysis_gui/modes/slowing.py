@@ -10,7 +10,7 @@ import numpy as np
 import LatticeEDM_analysis_library as EDM
 import tools
 from analysis_gui import data
-from analysis_gui.modes.base import ModeTab, color, show_message
+from analysis_gui.modes.base import ModeTab, color, show_message, legend_order, LEGEND_ORDER_TIP
 
 
 def parse_subgroups(text):
@@ -49,7 +49,8 @@ class SlowingTab(ModeTab):
         ("WeightedFit", "Weighted fits of averages", "bool", True,
          "Fits of averaged scans are weighted by their standard error (only with more than 2 scans)"),
         ("ManualP0On", "Manual guess On (A, c, FWHM, off)", "floats", "",
-         "Tried only if the automatic guess fails, with Manual guess Off. x in m/s, or V for setpoints"),
+         "Tried only if the automatic guess fails, with Manual guess Off. Amplitude and offset in ms.V; "
+         "x in m/s, or V for setpoints"),
         ("ManualP0Off", "Manual guess Off (A, c, FWHM, off)", "floats", ""),
         ("Exclude", "Exclude scans", "text", "", "Scans to leave out, e.g. 010_1"),
         ("--", "Summary"),
@@ -69,12 +70,27 @@ class SlowingTab(ModeTab):
 
     def build(self):
         self.add_tof_page()
+        tip = ("Plot against the probe frequency relative to the rest frame resonance (MHz) "
+               "instead of the velocity. Only for x axes converted to velocity")
         page = self.add_page("Scan fit", self.render_scan)
         page.add_combo("scan", "Scan")
+        page.add_check("freq", "Relative frequency", tip=tip)
         page = self.add_page("Group fit", self.render_group)
         page.add_combo("group", "Group")
+        page.add_check("freq", "Relative frequency", tip=tip)
+        page.add_check("norm", "Normalised", checked=True,
+                       tip="Normalised gated TOF (offset removed, divided by the Off fit's amplitude) with its "
+                           "fits, or the raw gated TOF (ms.V) with the Gaussian fits to it. The peak shift "
+                           "is the same either way")
         self.add_page("Summary", self.render_summary)
-        self.add_page("Compare", self.render_compare)
+        page = self.add_page("Compare", self.render_compare)
+        page.add_check("freq", "Relative frequency", tip=tip)
+        page.add_check("norm", "Normalised", checked=True,
+                       tip="Normalised gated TOF with its fits, or the raw gated TOF (ms.V) with the Gaussian "
+                           "fits to it")
+        page.add_check("off", "Off shots", checked=True, tip="Show the slowing Off points and fits")
+        page.add_text("order", "Legend order", placeholder="e.g. 3, 1, 2",
+                      tip=LEGEND_ORDER_TIP)
         self.add_page("TOFs in range", self.render_tofs)
         self.add_table("scans", "Scan fits")
         self.add_table("groups", "Group fits")
@@ -102,6 +118,25 @@ class SlowingTab(ModeTab):
         return traces
 
     # ------------------------------------------------------------ analysis
+    @staticmethod
+    def mhz_per_ms(axis, s):
+        """Relative probe frequency (MHz) per m/s of the velocity x axis (the
+        inverse of the conversion to velocity, through zero), or None if x is in V.
+        WM:       v = -df c/(f0 cos(angle))       -> df = -v cos(angle) f0/c
+        setpoint: v = -df lambda/cos(angle), df = (SP - SP0) x TCL calibration"""
+        if axis["in volts"]:
+            return None
+        cos = np.cos(np.radians(s["angle"]))
+        if axis["from setpoint"]:
+            return -cos/(s["wavelength"]*1e-3)        # MHz/(m/s), wavelength in nm
+        return -cos*s["Resonance"]*1e6/299792458.     # f0 in THz
+
+    def freq_ref(self, axis):
+        """What the relative frequency is relative to, for axis labels"""
+        if axis["from setpoint"]:
+            return "rest frame (zero-velocity setpoint %s V)" % self.ref_texts["CalRestSP"]
+        return "rest frame resonance %s THz" % self.ref_texts["Resonance"]
+
     def fit(self, x, on, off, axis, s, on_err=None, off_err=None, weighted=False):
         manual = None
         if s["ManualP0On"] and s["ManualP0Off"]:
@@ -117,6 +152,8 @@ class SlowingTab(ModeTab):
         if (s["CalTCLconv"] is None) != (s["CalTCLconverr"] is None):
             raise ValueError("Give both the TCL calibration and its error, or neither")
         exclude = set(data.parse_ids(s["Exclude"]))
+        # the reference values as typed, for the relative frequency axis labels
+        self.ref_texts = {k: self.form.raw(k).strip() for k in ("Resonance", "CalRestSP")}
         scans = {}
         skipped = []
         for label, arrays in self.scans.items():
@@ -241,6 +278,9 @@ class SlowingTab(ModeTab):
             avg = g["avg"]
             n = len(avg["x"])
             nan = np.full(n, np.nan)
+            # relative probe frequency, as the Relative frequency toggle of the plots
+            mhz = self.mhz_per_ms(g["axis"], self.last_settings)
+            xcol = "x (%s)" % avg["x unit"]
             for k in range(n):
                 tof_row = {"type": g["type"], "file IDs": g["ids"], "scans": "+".join(g["members"]),
                            "slowing time (ms)": g["slowing time"], "setpoint (V)": avg["setpoint"][k],
@@ -254,6 +294,9 @@ class SlowingTab(ModeTab):
                                     "On normalised err": (nan if res["norm On err"] is None else res["norm On err"])[k],
                                     "Off normalised": res["norm Off"][k],
                                     "Off normalised err": (nan if res["norm Off err"] is None else res["norm Off err"])[k]})
+                if mhz is not None:   # next to the x column
+                    tof_row = dict(sum(([(c, v), ("relativeFreq (MHz)", mhz*avg["x"][k])] if c == xcol
+                                        else [(c, v)] for c, v in tof_row.items()), []))
                 tof_rows.append(tof_row)
         self.tables["groups"].set_rows(rows)
         self.tables["tofs"].set_rows(tof_rows)
@@ -268,9 +311,18 @@ class SlowingTab(ModeTab):
         self.tables["lines"].set_rows(rows)
 
     # ------------------------------------------------------------ plots
-    def _plot_fit(self, fig, x, on, off, res, axis, title, on_err=None, off_err=None):
+    def _plot_fit(self, fig, x, on, off, res, axis, title, on_err=None, off_err=None, freq=False, norm=True):
         ax = fig.add_subplot()
         xunit, xname, xlabel, _ = EDM.SlowingAxisInfo(axis["in volts"])
+        k = self.mhz_per_ms(axis, self.last_settings) if freq else None
+        if freq and k is None:
+            title += "\n(x in volts: no relative frequency without the TCL calibration and zero-velocity setpoint)"
+        if k is None:
+            k = 1.
+        else:
+            # every x value, centre, width and shift scales by k (MHz per m/s)
+            xunit, xlabel = "MHz", "Relative frequency (MHz) to " + self.freq_ref(axis)
+            x = k*np.asarray(x)
         if res is None:
             if off_err is not None:
                 ax.fill_between(x, off - off_err, off + off_err, color=color(0), alpha=0.3)
@@ -280,23 +332,39 @@ class SlowingTab(ModeTab):
             ax.set_ylabel("Gated TOF")
             ax.set_title(title + ", fit failed")
         else:
-            span = np.linspace(np.min(x), np.max(x), 1000)
-            if res["norm Off err"] is not None:
-                ax.fill_between(res["x"], res["norm Off"] - res["norm Off err"], res["norm Off"] + res["norm Off err"],
-                                color=color(0), alpha=0.3)
-            if res["norm On err"] is not None:
-                ax.fill_between(res["x"], res["norm On"] - res["norm On err"], res["norm On"] + res["norm On err"],
-                                color=color(1), alpha=0.3)
-            fon, foff = res["fit ON"], res["fit OFF"]
-            ax.plot(res["x"], res["norm Off"], ".", color=color(0), label="Slowing Off")
-            ax.plot(span, tools.Gaussian_FWHM(span, *foff["best fit"]), color=color(0),
-                    label="Off: %.4g ± %.3g %s, FWHM %.4g" % (foff["best fit"][1], foff["error"][1], xunit, foff["best fit"][2]))
-            ax.plot(res["x"], res["norm On"], ".", color=color(1), label="Slowing On")
-            ax.plot(span, tools.Gaussian_FWHM(span, *fon["best fit"]), color=color(1),
-                    label="On: %.4g ± %.3g %s, FWHM %.4g" % (fon["best fit"][1], fon["error"][1], xunit, fon["best fit"][2]))
-            ax.set_ylabel("Normalised gated TOF")
-            ax.set_title("%s\n%.3g ± %.2g %s peak shift%s" % (title, res["peak shift"][0], res["peak shift"][1],
-                                                             res["shift unit"], ", weighted fit" if res["weighted"] else ""))
+            rx = k*np.asarray(res["x"])
+            span = np.linspace(np.min(rx), np.max(rx), 1000)
+            def curve(p):   # Gaussian fitted against velocity, drawn against x
+                return tools.Gaussian_FWHM(span/k, *p)
+            if norm or "raw fit ON" not in res:
+                yon, yoff = res["norm On"], res["norm Off"]
+                eon, eoff = res["norm On err"], res["norm Off err"]
+                fon, foff = res["fit ON"], res["fit OFF"]
+                ylabel = "Normalised gated TOF"
+            else:       # the gated TOFs and the Gaussian fits to them
+                yon, yoff = np.asarray(on, float), np.asarray(off, float)
+                eon, eoff = on_err, off_err
+                fon, foff = res["raw fit ON"], res["raw fit OFF"]
+                ylabel = "Gated TOF (ms.V)"
+            if eoff is not None:
+                ax.fill_between(rx, yoff - eoff, yoff + eoff, color=color(0), alpha=0.3)
+            if eon is not None:
+                ax.fill_between(rx, yon - eon, yon + eon, color=color(1), alpha=0.3)
+            ak = abs(k)
+            ax.plot(rx, yoff, ".", color=color(0), label="Slowing Off")
+            ax.plot(span, curve(foff["best fit"]), color=color(0),
+                    label="Off: %.4g ± %.3g %s, FWHM %.4g" % (k*foff["best fit"][1], ak*foff["error"][1], xunit,
+                                                               ak*abs(foff["best fit"][2])))
+            ax.plot(rx, yon, ".", color=color(1), label="Slowing On")
+            ax.plot(span, curve(fon["best fit"]), color=color(1),
+                    label="On: %.4g ± %.3g %s, FWHM %.4g" % (k*fon["best fit"][1], ak*fon["error"][1], xunit,
+                                                              ak*abs(fon["best fit"][2])))
+            ax.set_ylabel(ylabel)
+            shift, shift_err, shift_unit = res["peak shift"][0], res["peak shift"][1], res["shift unit"]
+            if xunit == "MHz" and shift_unit == "m/s":
+                shift, shift_err, shift_unit = k*shift, abs(k)*shift_err, "MHz"
+            ax.set_title("%s\n%.3g ± %.2g %s peak shift%s" % (title, shift, shift_err,
+                                                             shift_unit, ", weighted fit" if res["weighted"] else ""))
         ax.set_xlabel(xlabel)
         ax.legend(fontsize=8)
 
@@ -308,7 +376,8 @@ class SlowingTab(ModeTab):
             return
         s = self.last_settings
         self._plot_fit(fig, r["x"], r["On"], r["Off"], r["fit"], r["axis"],
-                       "%s, %g ms slowing, %g-%g ms gate" % (label, r["slowing time"], s["SigStart"], s["SigEnd"]))
+                       "%s, %g ms slowing, %g-%g ms gate" % (label, r["slowing time"], s["SigStart"], s["SigEnd"]),
+                       freq=page.value("freq"))
 
     def render_group(self, page, fig):
         g = self.results["groups"].get(page.value("group"))
@@ -320,7 +389,7 @@ class SlowingTab(ModeTab):
         self._plot_fit(fig, a["x"], a["On"], a["Off"], g["fit"], g["axis"],
                        "%s: %s, %g ms slowing, %g-%g ms gate" % (
                            page.value("group"), "+".join(g["members"]), g["slowing time"], s["SigStart"], s["SigEnd"]),
-                       a["On err"], a["Off err"])
+                       a["On err"], a["Off err"], freq=page.value("freq"), norm=page.value("norm"))
 
     def render_summary(self, page, fig):
         summary = self.results["summary"]
@@ -348,32 +417,70 @@ class SlowingTab(ModeTab):
         ax.set_title("%s slowing summary, gate %g ms to %g ms" % (day, s["SigStart"], s["SigEnd"]))
         ax.legend(fontsize=8)
 
+    legend_order = staticmethod(legend_order)
+
     def render_compare(self, page, fig):
         groups = {k: g for k, g in self.results["groups"].items() if g["fit"] is not None}
         if not groups:
             show_message(fig, "No fitted groups")
             return
+        norm, freq, show_off = page.value("norm"), page.value("freq"), page.value("off")
+        # relative frequency only if every group's x axis converts (velocity, not volts)
+        factors = {k: self.mhz_per_ms(g["axis"], self.last_settings) for k, g in groups.items()}
+        notes = []
+        if freq and any(f is None for f in factors.values()):
+            notes.append("x in volts for some groups: no relative frequency without the TCL calibration and "
+                         "zero-velocity setpoint")
+            freq = False
         ax = fig.add_subplot()
-        xunits = set()
+        xunits, refs = set(), []
         for i, (gname, g) in enumerate(groups.items()):
             res = g["fit"]
-            span = np.linspace(np.min(res["x"]), np.max(res["x"]), 1000)
-            if res["norm On err"] is not None:
-                ax.fill_between(res["x"], res["norm On"] - res["norm On err"], res["norm On"] + res["norm On err"],
-                                color=color(i), alpha=0.3)
-            if res["norm Off err"] is not None:
-                ax.fill_between(res["x"], res["norm Off"] - res["norm Off err"], res["norm Off"] + res["norm Off err"],
-                                color=color(i), alpha=0.15)
-            ax.plot(res["x"], res["norm On"], "o", color=color(i), markersize=4)
-            ax.plot(res["x"], res["norm Off"], "o", color=color(i), markerfacecolor="none", markersize=4, alpha=0.7)
-            ax.plot(span, tools.Gaussian_FWHM(span, *res["fit ON"]["best fit"]), color=color(i),
+            k = factors[gname] if freq else 1.
+            rx = k*np.asarray(res["x"])
+            span = np.linspace(np.min(rx), np.max(rx), 1000)
+            if norm:
+                yon, yoff = res["norm On"], res["norm Off"]
+                eon, eoff = res["norm On err"], res["norm Off err"]
+                fon, foff = res["fit ON"]["best fit"], res["fit OFF"]["best fit"]
+            else:       # the averaged gated TOFs and the Gaussian fits to them
+                a = g["avg"]
+                yon, yoff = np.asarray(a["On"], float), np.asarray(a["Off"], float)
+                eon, eoff = a["On err"], a["Off err"]
+                fon, foff = res["raw fit ON"]["best fit"], res["raw fit OFF"]["best fit"]
+            if eon is not None:
+                ax.fill_between(rx, yon - eon, yon + eon, color=color(i), alpha=0.3)
+            if eoff is not None and show_off:
+                ax.fill_between(rx, yoff - eoff, yoff + eoff, color=color(i), alpha=0.15)
+            ax.plot(rx, yon, "o", color=color(i), markersize=4)
+            if show_off:
+                ax.plot(rx, yoff, "o", color=color(i), markerfacecolor="none", markersize=4, alpha=0.7)
+            # Gaussians fitted against x as it was (velocity or V), drawn against the x shown
+            ax.plot(span, tools.Gaussian_FWHM(span/k, *fon), color=color(i),
                     label="%s, %g ms" % (gname, g["slowing time"]))
-            ax.plot(span, tools.Gaussian_FWHM(span, *res["fit OFF"]["best fit"]), "-.", color=color(i))
+            if show_off:
+                ax.plot(span, tools.Gaussian_FWHM(span/k, *foff), "-.", color=color(i))
             xunits.add(res["x unit"])
-        ax.set_xlabel(EDM.SlowingAxisInfo(xunits == {"V"})[2])
-        ax.set_ylabel("Normalised gated TOF")
-        ax.set_title("Slowing comparison: On filled points and solid fits, Off open points and dash-dot fits")
-        ax.legend(fontsize=8)
+            if freq:
+                refs.append(self.freq_ref(g["axis"]))
+        if freq:
+            refs = list(dict.fromkeys(refs))
+            ax.set_xlabel("Relative frequency (MHz) to " + (refs[0] if len(refs) == 1 else "the rest frame"))
+            if len(refs) > 1:
+                notes.append("groups relative to different references: " + "; ".join(refs))
+        else:
+            ax.set_xlabel(EDM.SlowingAxisInfo(xunits == {"V"})[2])
+        ax.set_ylabel("Normalised gated TOF" if norm else "Gated TOF (ms.V)")
+        title = "Slowing comparison: On filled points and solid fits" + (
+            ", Off open points and dash-dot fits" if show_off else " (Off shots hidden)")
+        handles, labels = ax.get_legend_handles_labels()
+        order, bad = self.legend_order(labels, page.value("order"))
+        if bad:
+            notes.append("legend order: no group matches %s" % ", ".join(bad))
+        if notes:
+            title += "\n" + "; ".join(notes)
+        ax.set_title(title)
+        ax.legend([handles[i] for i in order], [labels[i] for i in order], fontsize=8)
 
     def render_tofs(self, page, fig):
         s = self.last_settings

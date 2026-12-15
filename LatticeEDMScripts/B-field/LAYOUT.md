@@ -166,9 +166,11 @@ by serial (`--device-name A10QHMQMA`); the serial is looked up in the
 list, so the data are still filed under the number (a serial not in the
 list is refused).
 
-With two or more sensors, one is the modulation master (command 78) and
-the others are slaves (command 73) -- QuSpin's fix for the slave's
-sub-Hz sine (support 2026-08-06, confirmed on the bench 2026-10-15):
+With two or more sensors, one is master and the others slaves, for both
+the heater sync (commands 78 / 73: QuSpin's fix for the slave's sub-Hz
+sine, support 2026-08-06, confirmed on the bench 2026-10-15) and the
+modulation (commands 113 / 114, QuSpin support 2026-11; before
+2026-11-20 only 78/73 were sent, so the modulation roles were not set):
 the first sensor by default, or the one chosen (`--master 2`, or
 "Modulation master" in the GUI); that decides which head gets the master
 command, not where it plugs in.

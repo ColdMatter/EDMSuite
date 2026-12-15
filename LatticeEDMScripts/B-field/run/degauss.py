@@ -9,10 +9,17 @@ same exit codes: 0 verified pass / 30 QC refused or stream missing
 trigger (nothing driven) / 130 Ctrl-C / 1 crash.
 
   python run/degauss.py --status
+  python run/degauss.py --watch      (a cycle left running)
   python run/degauss.py --check --amps "1,1.5,2,2.5"
   python run/degauss.py --run --amp 8 --coil parallel4
   python run/degauss.py --run --amp 8 --coil parallel4 --plot
   python run/degauss.py --replay <run folder>\stream_c01.csv [more.csv ...]
+  python run/degauss.py --run --amp 5 --coil Layer1 --emf
+
+--emf / --no-emf: record the free pickup coil on the USB-6008 during the
+cycle (emf_cNN.csv; default [emf_monitor] enabled). A missing card is
+reported and the degauss goes on without it. Compare its flux with the
+drive coil's: python -m bfield.analysis.emf <run folder>
 
 Every cycle also saves stream_cNN.png beside its stream_cNN.csv: current
 and voltage against time and the I-V loop, as in Twinleaf's DG Control
@@ -45,6 +52,9 @@ def build_parser():
                    help="stepped short cycles for the saturation search")
     p.add_argument("--run", action="store_true",
                    help="one full degauss cycle")
+    p.add_argument("--watch", action="store_true",
+                   help="follow a cycle already running to idle (nothing "
+                        "triggered; Ctrl-C aborts it)")
     p.add_argument("--port", default=None,
                    help="serial port (default: config [degausser] port)")
     p.add_argument("--amp", type=float, default=None,
@@ -77,6 +87,14 @@ def build_parser():
                         "the unit at 8 for normal runs: 16 gives only 10 "
                         "samples per period at 20 Hz, too few for the "
                         "waveform (2026-11-04 run 4)")
+    emf = p.add_mutually_exclusive_group()
+    emf.add_argument("--emf", dest="emf", action="store_true", default=None,
+                     help="record the pickup coil (EMF monitor, USB-6008) "
+                          "during --check / --run; skipped with a warning "
+                          "if the card is absent")
+    emf.add_argument("--no-emf", dest="emf", action="store_false",
+                     help="do not record the pickup coil even if "
+                          "[emf_monitor] enabled")
     p.add_argument("--plot", action="store_true",
                    help="--check / --run: live window with current, voltage "
                         "and the I-V loop; stays up until closed")
@@ -106,10 +124,11 @@ def main(argv=None):
             raise ConfigError(f"--replay needs the GUI packages ({e})")
         replay(args.replay, say=lambda tag, msg: print(f"[{tag}] {msg}"))
         return 0
-    picked = [m for m in ("status", "check", "run") if getattr(args, m)]
+    picked = [m for m in ("status", "check", "run", "watch")
+              if getattr(args, m)]
     if len(picked) != 1:
-        raise ConfigError("pick exactly one mode: --status, --check or --run"
-                          " (or --replay)")
+        raise ConfigError("pick exactly one mode: --status, --check, --run "
+                          "or --watch (or --replay)")
     if args.plot and picked[0] == "status":
         raise ConfigError("--plot goes with --check or --run")
     ctx, lab = open_from_args(args)
@@ -122,7 +141,7 @@ def main(argv=None):
                  else float(dcfg.get("max_amp_A", 8.0))),
         outdir=args.outdir, name=args.name, coil=args.coil,
         confirm_checklist=args.confirm_checklist,
-        decimation=args.decimation)
+        decimation=args.decimation, emf=args.emf)
     live = open_live_window() if args.plot else None
     sess = DegaussSession(ctx, lab, s, live=live)
     code = sess.run()

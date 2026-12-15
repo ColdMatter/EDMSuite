@@ -34,6 +34,20 @@ def set_speed(speed, wall=None):
         _state["speed"] = float(speed)
 
 
+def use_real_time():
+    """Back to the PC's own clock: speed 1, wall time = time.time().
+
+    For the real lab. set_speed(1) alone keeps the wall time it is called
+    at, so a GUI that had run the simulator fast stamped a later bench
+    run ~20 min ahead of the PC clock (run 009, 2026-11-04).
+    """
+    with _lock:
+        _state["real0"] = _time.monotonic()
+        _state["sim0"] = _time.monotonic()
+        _state["wall0"] = _time.time()
+        _state["speed"] = 1.0
+
+
 def speed():
     return _state["speed"]
 

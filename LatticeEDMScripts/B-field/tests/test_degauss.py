@@ -90,6 +90,49 @@ def test_qc_fails_closed_without_a_current_column():
     assert qc_metrics(rows, ["time", "x"])["verdict"] == "fail"
 
 
+def _dg_rows(taper_s, soak_s=0.0, cooldown_s=10.0, rate=50.0, amp=8.0):
+    """Synthetic DG stream: measuring 1 s, ramp 1 s, soak, linear taper,
+    cooldown; current is a 10 Hz sine under the envelope."""
+    import math
+    phases = [(4, 1.0), (5, 1.0), (6, soak_s), (7, taper_s), (8, cooldown_s)]
+    rows, k = [], 0
+    for code, secs in phases:
+        n = int(round(secs * rate))
+        for j in range(n):
+            if code in (5, 6):
+                env = amp
+            elif code == 7:
+                env = amp * (1 - j / n)
+            else:
+                env = 0.0
+            rows.append((env * math.sin(2 * math.pi * 10 * k / rate),
+                         code))
+            k += 1
+    return rows
+
+
+def test_qc_checks_taper_length_with_zero_soak():
+    # 0 s soak: the fixed 10 s cooldown anchors the rate (13 Nov 005/006)
+    cols = ["degauss.A", "status"]
+    exp = {"soaktime": 0.0, "duration": 100.0}
+    qc = qc_metrics(_dg_rows(100.0), cols, exp)
+    assert qc["verdict"] == "pass", qc["reasons"]
+    assert qc["stream_rate_hz"] == pytest.approx(50.0)
+    assert qc["taper_measured_s"] == pytest.approx(100.0, abs=0.1)
+    # a taper cut short is still caught
+    qc = qc_metrics(_dg_rows(60.0), cols, exp)
+    assert qc["verdict"] == "fail"
+    assert any("cut short" in r for r in qc["reasons"])
+
+
+def test_qc_zero_soak_without_cooldown_uses_measuring_phase():
+    cols = ["degauss.A", "status"]
+    qc = qc_metrics(_dg_rows(40.0, cooldown_s=0.0), cols,
+                    {"soaktime": 0.0, "duration": 100.0})
+    assert qc["stream_rate_hz"] == pytest.approx(50.0)
+    assert any("cut short" in r for r in qc["reasons"])
+
+
 # -- the waveform figure and the live window ---------------------------
 
 class FakeLive:
@@ -314,3 +357,288 @@ def test_20hz_is_not_flagged():
                                               amp=8.0, freq=20.0,
                                               coil="parallel"))
     assert not any("freq" in n for n in notes)
+
+
+# tio's threads end with SystemExit, which Python's thread hook ignores
+# but pytest's reports
+@pytest.mark.filterwarnings(
+    "ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_close_releases_the_tio_port(monkeypatch):
+    """2026-11-06: tio's close() is a stub, so the GUI's second degauss
+    could not open COM5 (error 10). close() must stop tio's threads and
+    close the port, without tripping tio's os._exit paths."""
+    pytest.importorskip("tio")
+    import threading
+    import serial
+    import tio.tio_session as ts
+    from bfield.devices.degausser import TwinleafDG
+
+    opened = []
+    real = serial.serial_for_url
+
+    def loop(url, **kw):
+        port = real("loop://", **kw)
+        opened.append(port)
+        return port
+
+    monkeypatch.setattr(ts.serial, "serial_for_url", loop)
+    sess = ts.TIOSession("COM99", specialize=False)
+
+    class Dev:
+        _tio = sess
+
+    class Ctx:
+        def warn(self, msg, warnings=None):
+            raise AssertionError(msg)
+
+    dg = TwinleafDG("COM99", Ctx(), [])
+    dg.dev = Dev()
+    before = threading.active_count()
+    dg.close()
+    assert not sess.socket_recv_thread.is_alive()
+    assert not opened[0].is_open
+    sess.socket_send_thread.join(2)
+    assert not sess.socket_send_thread.is_alive()
+    assert threading.active_count() <= before - 2
+    dg.close()                      # a second close is harmless
+
+
+def running_unit(lab, monkeypatch, taper=10.0):
+    """A simulated DG already mid-cycle, shared by every connect (the
+    unit keeps running when the program that started it dies)."""
+    from bfield.devices import simulated
+    dev = simulated.FakeTioDevice("COM5", lab.world)
+    dev.degauss.waveform.duration(taper)
+    dev.degauss.waveform.soaktime(2.0)
+    dev.degauss.trigger()
+    monkeypatch.setattr(simulated, "dg_backend", lambda world: (lambda p: dev))
+    return dev
+
+
+def test_run_refuses_to_trigger_into_a_running_cycle(sim_lab, tmp_path,
+                                                     monkeypatch):
+    # 2026-11-10: the GUI died mid-cycle; the next run triggered into it
+    ctx, lab = sim_lab(60.0)
+    running_unit(lab, monkeypatch)
+    sess = DegaussSession(ctx, lab, settings(tmp_path))
+    code = sess.run()
+    d = doc_of(sess)
+    assert code != 0 and d["outcome"] == "failed"
+    assert "already running a cycle" in d["end_reason"]
+    assert d["running"] and d["cycles"] == []          # nothing triggered
+
+
+def test_watch_follows_a_running_cycle_to_idle(sim_lab, tmp_path,
+                                               monkeypatch):
+    ctx, lab = sim_lab(60.0)
+    running_unit(lab, monkeypatch)
+    sess = DegaussSession(ctx, lab, settings(tmp_path, mode="watch",
+                                             name="DegaussWatch"))
+    assert sess.run() == 0
+    d = doc_of(sess)
+    cyc = d["cycles"][0]
+    assert cyc["watched"] and cyc["outcome"] == "watched-to-idle"
+    assert cyc["n_rows"] > 100 and cyc["stream_csv"]
+    assert d["outcome"] == "completed"
+
+
+def test_watch_with_nothing_running(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    sess = DegaussSession(ctx, lab, settings(tmp_path, mode="watch"))
+    assert sess.run() == 0
+    assert doc_of(sess)["end_reason"] == "nothing running"
+
+
+def test_status_reports_a_running_cycle(sim_lab, tmp_path, monkeypatch):
+    ctx, lab = sim_lab(60.0)
+    running_unit(lab, monkeypatch)
+    sess = DegaussSession(ctx, lab, settings(tmp_path, mode="status"))
+    assert sess.run() == 0
+    assert doc_of(sess)["running"]
+
+
+def test_an_unexpected_error_keeps_its_traceback(sim_lab, tmp_path,
+                                                 monkeypatch):
+    from bfield.devices.degausser import TwinleafDG
+
+    def boom(self):
+        raise IndexError("list index out of range")
+    monkeypatch.setattr(TwinleafDG, "trigger", boom)
+    ctx, lab = sim_lab(60.0)
+    sess = DegaussSession(ctx, lab, settings(tmp_path))
+    assert sess.run() == 1
+    d = doc_of(sess)
+    assert "IndexError" in d["traceback"] and "boom" in d["traceback"]
+
+
+# -- tio's os._exit paths (2026-11-12: the GUI died just after the stream
+# csv was saved, twice; no traceback, no Windows crash event) --
+
+def _loop_session(monkeypatch):
+    """A real tio session on pyserial's loopback port; os._exit records
+    instead of ending pytest."""
+    pytest.importorskip("tio")
+    import serial
+    import tio.tio_session as ts
+    exits = []
+
+    def fake_exit(code):
+        exits.append(code)
+        raise SystemExit
+    monkeypatch.setattr(os, "_exit", fake_exit)
+    real = serial.serial_for_url
+    monkeypatch.setattr(ts.serial, "serial_for_url",
+                        lambda url, **kw: real("loop://", **kw))
+    sess = ts.TIOSession("COM99", specialize=False)
+    return sess, exits
+
+
+def _wait(cond, timeout=5.0):
+    import time
+    t_end = time.monotonic() + timeout
+    while time.monotonic() < t_end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+LAG_BYTES = b"\x01" * 3000      # ~0.26 s of the 115200-baud stream, unread
+
+
+@pytest.mark.filterwarnings(
+    "ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_unguarded_tio_reader_ends_the_process_on_a_lag(monkeypatch):
+    sess, exits = _loop_session(monkeypatch)
+    sess.serial.write(LAG_BYTES)
+    assert _wait(lambda: exits), "tio's overload exit not reproduced"
+    sess.alive = False
+
+
+@pytest.mark.filterwarnings(
+    "ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_guarded_tio_reader_survives_a_lag(monkeypatch):
+    from bfield.devices.degausser import guard_tio_session
+    sess, exits = _loop_session(monkeypatch)
+    seen = []
+    guard_tio_session(sess, lambda kind, detail: seen.append((kind, detail)))
+    sess.serial.write(LAG_BYTES)
+    assert _wait(lambda: seen)
+    assert seen[0][0] == "overload" and seen[0][1] > 2000
+    assert sess.socket_recv_thread.is_alive()
+    assert exits == []
+    sess.alive = False
+
+
+@pytest.mark.filterwarnings(
+    "ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_guarded_tio_serial_error_stops_only_the_reader(monkeypatch):
+    import serial
+    from bfield.devices.degausser import guard_tio_session
+    sess, exits = _loop_session(monkeypatch)
+    seen = []
+    guard_tio_session(sess, lambda kind, detail: seen.append((kind, detail)))
+
+    def broken(*_a, **_k):
+        raise serial.SerialException("device disconnected")
+    monkeypatch.setattr(sess.serial, "read", broken)
+    sess.socket_recv_thread.join(5.0)
+    assert not sess.socket_recv_thread.is_alive()
+    assert seen and seen[0][0] == "serial"
+    assert exits == []
+
+
+@pytest.mark.filterwarnings(
+    "ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_dg_reports_a_lag_and_still_releases_the_port(monkeypatch):
+    from bfield.devices.degausser import TwinleafDG
+    sess, exits = _loop_session(monkeypatch)
+
+    class Dev:
+        _tio = sess
+
+    class Ctx:
+        def warn(self, msg, sink):
+            sink.append(msg)
+    warnings = []
+    dg = TwinleafDG("loop://", Ctx(), warnings, backend=lambda _p: Dev())
+    dg.connect()                    # installs the guard
+    sess.serial.write(LAG_BYTES)
+    assert _wait(lambda: dg.tio_trouble["overload"] >= 1)
+    dg.close()
+    assert not sess.socket_recv_thread.is_alive()
+    assert not sess.serial.is_open
+    assert exits == []
+    assert any("fell behind" in w for w in warnings)
+
+
+# ------------------------------------------------- optional EMF monitor
+
+def test_emf_monitor_records_pickup_beside_the_stream(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    sess = DegaussSession(ctx, lab, settings(tmp_path, emf=True))
+    assert sess.run() == 0
+    d = doc_of(sess)
+    assert d["emf_monitor"]["wanted"] and d["emf_monitor"]["available"]
+    em = d["cycles"][0]["emf"]
+    assert em["error"] is None and em["file"] == "emf_c01.csv"
+    assert em["n_samples"] > 1000 and em["peak_V"] > 0.1
+    assert os.path.exists(os.path.join(sess.outdir, "emf_c01.csv"))
+    # drawn automatically after the cycle, in a child process
+    assert d["cycles"][0]["emf_compare"] == "emf_compare_c01.png"
+    assert os.path.exists(os.path.join(sess.outdir, "emf_compare_c01.png"))
+    # the comparison lines the pickup up with the drive coil
+    from bfield.analysis.emf import compare_cycle, write_outputs
+    table, info = compare_cycle(sess.outdir, 1)
+    import numpy as np
+    r = table["lam1_over_Phi1"]
+    assert np.isfinite(r).sum() > 10
+    for path in write_outputs(sess.outdir, 1, table, info):
+        assert os.path.exists(path)
+
+
+def test_missing_emf_card_does_not_stop_the_degauss(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    lab.world.inject(emf_missing=True)
+    sess = DegaussSession(ctx, lab, settings(tmp_path, emf=True))
+    assert sess.run() == 0
+    d = doc_of(sess)
+    assert d["outcome"] == "completed" and d["t0"]
+    assert d["emf_monitor"]["available"] is False
+    assert "not found" in d["emf_monitor"]["reason"]
+    assert any("EMF monitor unavailable" in w for w in d["warnings"])
+    assert "emf" not in d["cycles"][0]
+
+
+def test_emf_read_failure_mid_cycle_keeps_the_degauss(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    lab.world.inject(emf_fail_after_s=10.0)
+    sess = DegaussSession(ctx, lab, settings(tmp_path, emf=True))
+    assert sess.run() == 0
+    em = doc_of(sess)["cycles"][0]["emf"]
+    assert "read stopped" in em["error"]
+    assert em["file"] == "emf_c01.csv" and em["n_samples"] > 0
+
+
+def test_emf_monitor_off_by_default(sim_lab, tmp_path):
+    ctx, lab = sim_lab(60.0)
+    sess = DegaussSession(ctx, lab, settings(tmp_path))
+    assert sess.run() == 0
+    d = doc_of(sess)
+    assert d["emf_monitor"]["wanted"] is False
+    assert not os.path.exists(os.path.join(sess.outdir, "emf_c01.csv"))
+
+
+def test_emf_cli_flags(monkeypatch):
+    import importlib.util
+    run_dir = os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), "run")
+    monkeypatch.syspath_prepend(run_dir)
+    spec = importlib.util.spec_from_file_location(
+        "run_degauss", os.path.join(run_dir, "degauss.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    p = mod.build_parser()
+    assert p.parse_args(["--run"]).emf is None
+    assert p.parse_args(["--run", "--emf"]).emf is True
+    assert p.parse_args(["--run", "--no-emf"]).emf is False

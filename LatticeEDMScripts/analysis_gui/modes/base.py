@@ -27,6 +27,28 @@ def color(i):
     return c[i % len(c)]
 
 
+def legend_order(labels, spec):
+    """Indices of labels in the order given by spec: comma-separated
+    positions (1-based) or label starts, then the rest in their order.
+    Returns (order, tokens that matched nothing)."""
+    order, bad = [], []
+    for token in [t.strip() for t in spec.replace(";", ",").split(",") if t.strip()]:
+        if token.isdigit() and 1 <= int(token) <= len(labels):
+            idx = [int(token) - 1]
+        else:
+            idx = [i for i, lab in enumerate(labels) if lab == token] or \
+                  [i for i, lab in enumerate(labels) if lab.startswith(token)]
+        if not idx:
+            bad.append(token)
+        order += [i for i in idx if i not in order]
+    return order + [i for i in range(len(labels)) if i not in order], bad
+
+
+LEGEND_ORDER_TIP = ("Order of the legend: positions in the default order (1 = first) or group names "
+                    "(the start is enough), separated by commas. Groups not listed follow in their "
+                    "usual order. Press Enter to apply")
+
+
 def gate_lines(ax, s, keys=("SigStart", "SigEnd", "BkgStart", "BkgEnd")):
     """Dashed lines at the gates in settings s (signal black, background grey)"""
     for k in keys:

@@ -37,23 +37,27 @@ def parse_ids(text):
     return ids
 
 
-def keyword_pattern(keyword):
+def keyword_pattern(keyword, ext=".zip"):
     """Glob pattern for a keyword: "Duration" -> "*Duration*.zip". A keyword
-    with wildcards is used as it is (.zip added if missing)."""
+    with wildcards is used as it is (the extension, .zip or e.g. .csv, added if missing)."""
     keyword = keyword.strip()
     if not any(c in keyword for c in "*?["):
         keyword = "*" + keyword + "*"
-    if not keyword.lower().endswith(".zip"):
-        keyword += ".zip"
+    if not keyword.lower().endswith(ext):
+        keyword += ext
     return keyword
 
 
-def find_files(folder, keyword):
-    """[(file ID, path)] of the matching files in folder, sorted by name"""
+def find_files(folder, keyword, ext=".zip"):
+    """[(file ID, path)] of the matching files in folder, sorted by name. The
+    ID of a .zip is its number (file_id); of other files, the name without the
+    extension (spaces and commas made _, as they separate IDs)."""
     if not folder or not os.path.isdir(folder):
         return []
-    paths = glob.glob(os.path.join(glob.escape(folder), keyword_pattern(keyword)))
-    return [(file_id(p), p) for p in sorted(paths, key=lambda p: os.path.basename(p))]
+    paths = glob.glob(os.path.join(glob.escape(folder), keyword_pattern(keyword, ext)))
+    ids = file_id if ext == ".zip" else (
+        lambda p: re.sub(r"[,\s;]+", "_", os.path.splitext(os.path.basename(p))[0]))
+    return [(ids(p), p) for p in sorted(paths, key=lambda p: os.path.basename(p))]
 
 
 class ScanCache:

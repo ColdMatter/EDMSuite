@@ -110,10 +110,10 @@ class SensorPicker(QWidget):
         mrow.addWidget(QLabel("Modulation master:"))
         self.master_box = QComboBox()
         self.master_box.setToolTip(
-            "With two or more sensors one drives the modulation (command "
-            "78) and the others follow (command 73; QuSpin: one master per "
-            "bench). This only decides which head gets the master command, "
-            "not where it plugs in.")
+            "With two or more sensors one is master (heater sync command "
+            "78, modulation command 113) and the others follow (73, 114; "
+            "QuSpin: one master per bench). This only decides which head "
+            "gets the master commands, not where it plugs in.")
         self.master_box.currentIndexChanged.connect(lambda *_: None)
         mrow.addWidget(self.master_box, 1)
         lay.addWidget(self.master_row)
@@ -356,7 +356,10 @@ class QZFMForm(ProcedureForm):
 
     def build(self):
         self.mode = self.add("Mode", _combo(
-            ["record", "setup", "zero", "standby", "status"], "record"))
+            ["record", "setup", "zero", "set sync", "standby", "status"],
+            "record"),
+            "set sync: apply master-slave to sensors already set up one "
+            "by one (setup, sync none), watch them 30 s; zero afterwards")
         self.pick = self.add("Sensors", SensorPicker(self.config, (1, 2),
                                                      with_master=True))
         self.axes = self.add("Axes to record", _combo(list(AXES_CHOICES)),
@@ -369,10 +372,19 @@ class QZFMForm(ProcedureForm):
         self.axes.currentIndexChanged.connect(self.pick.update_plan)
         self.seconds = self.add("Record length", _num(1, 36000, 900, 0, 60,
                                                       "s"))
+        self.settle = self.add(
+            "Settle after calibrate", _num(0, 36000, 0, 0, 300, "s"),
+            "Record and setup modes: hold the locked sensors this long "
+            "after the field zero and calibrate, before the record (as "
+            "--settle), reading each every 5 s "
+            "into settle_house.csv; the session ends if a laser goes off "
+            "or a lock stays lost. 0 = no settle. Run 003 used 1800 s.")
         self.sync = self.add("Modulation sync", _combo(
-            ["default", "master-slave", "none", "independent"]),
+            ["default", "master-slave", "heater-only", "none"]),
             "default: master-slave with two or more sensors, none with "
-            "one")
+            "one. Every sensor is first cleared to master (78, 113). "
+            "master-slave: slaves get 73 + 114. heater-only: slaves get "
+            "73 only (as before 20 Nov). none: stop after the clear")
         self.standby_after = self.add(
             "Standby afterwards", _checked(True),
             "Record mode: put the sensors in standby (laser and heater "
@@ -398,6 +410,8 @@ class QZFMForm(ProcedureForm):
         plan_kw = dict(seconds=self.seconds.value(),
                        axes=self.axes_value(),
                        sync=None if sync == "default" else sync,
+                       settle=(self.settle.value()
+                               if mode in ("record", "setup") else 0.0),
                        require_factors=self.require.isChecked(),
                        notes=self.notes.text().strip() or None,
                        outdir=self.outdir(), name=self.run_name())
@@ -423,6 +437,7 @@ class QZFMForm(ProcedureForm):
             if not standby_after:
                 return {"record": session.record, "setup": session.setup,
                         "zero": session.zero,
+                        "set sync": session.set_sync,
                         "standby": session.standby}[mode]()
             try:
                 return session.record()
@@ -461,14 +476,16 @@ class DegaussForm(ProcedureForm):
     title = "Degauss"
     bench_ok = True
     cli = "run/degauss.py"
-    blurb = ("Twinleaf DG: status, a stepped saturation check, or one full "
-             "cycle with the readback gate and taper QC. Same as "
-             "run/degauss.py. You are asked the safety checklist before "
-             "anything is driven.")
+    blurb = ("Twinleaf DG: status, a stepped saturation check, one full "
+             "cycle with the readback gate and taper QC, or watch: follow a "
+             "cycle already running (e.g. after the GUI closed mid-cycle) "
+             "to idle; Abort there aborts it. Run and check refuse to start "
+             "while the unit is mid-cycle. Same as run/degauss.py. You are "
+             "asked the safety checklist before anything is driven.")
 
     def build(self):
         d = self.config.section("degausser")
-        self.mode = self.add("Mode", _combo(["run", "check", "status"], "run"))
+        self.mode = self.add("Mode", _combo(["run", "check", "status", "watch"], "run"))
         self.amp = self.add("Amplitude (run)", _num(0.1, 10, 8.0, 2, 0.5, "A"))
         self.amps = self.add("Amplitudes (check)", _text("1,1.5,2,2.5"),
                              "increasing, comma separated")
@@ -480,6 +497,11 @@ class DegaussForm(ProcedureForm):
                              "the connected winding -- required for a run")
         self.max_amp = self.add("Max amplitude", _num(
             0.1, 10, float(d.get("max_amp_A", 8.0)), 2, 0.5, "A"))
+        emf = self.config.section("emf_monitor") or {}
+        self.emf = self.add("EMF monitor", _checked(bool(emf.get("enabled"))),
+                            "record the free pickup coil on the USB-6008 "
+                            "(emf_cNN.csv); skipped with a warning if the "
+                            "card is not connected")
         self.add_outdir("Degauss (DegaussCheck for check)")
 
     def quick_test(self):
@@ -494,7 +516,7 @@ class DegaussForm(ProcedureForm):
             freq=self.freq.value(), soak=self.soak.value(),
             taper=self.taper.value(), max_amp=self.max_amp.value(),
             coil=self.coil.text().strip() or None, outdir=self.outdir(),
-            name=self.run_name())
+            name=self.run_name(), emf=self.emf.isChecked())
         return Job(f"Degauss {mode}",
                    lambda ctx, lab: DegaussSession(ctx, lab, s).run())
 

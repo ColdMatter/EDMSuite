@@ -20,10 +20,13 @@ import os
 import numpy as np
 
 STREAM_ROW_HZ_NOMINAL = 348.0       # bench 08-12; 08-14 streams ran ~400
-PHASE_LABELS = {4: "measuring", 5: "ramping", 6: "soaking", 7: "taper",
-                8: "cooldown", 0: "idle", -3: "FAULT"}
-PHASE_COLOURS = {4: "#9e9e9e", 5: "#ff9800", 6: "#e53935", 7: "#1e88e5",
-                 8: "#43a047", 0: "#9e9e9e", -3: "#000000"}
+PHASE_LABELS = {3: "starting", 4: "measuring", 5: "ramping", 6: "soaking",
+                7: "taper", 8: "cooldown", 0: "idle",
+                -1: "FAULT: load R", -2: "FAULT: power SOA",
+                -3: "FAULT: over temp", -4: "FAULT: over voltage"}
+PHASE_COLOURS = {3: "#9e9e9e", 4: "#9e9e9e", 5: "#ff9800", 6: "#e53935",
+                 7: "#1e88e5", 8: "#43a047", 0: "#9e9e9e", -1: "#000000",
+                 -2: "#000000", -3: "#000000", -4: "#000000"}
 
 
 def column_indices(columns):
