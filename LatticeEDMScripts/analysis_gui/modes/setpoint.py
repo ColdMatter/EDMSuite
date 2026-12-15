@@ -24,6 +24,9 @@ class SetpointTab(ModeTab):
         ("BkgStart", "Background start", "float", 70),
         ("BkgEnd", "Background end", "float", 78),
         ("detector", "Detector", "int", 0),
+        ("IgnoreOff", "Ignore Off shots", "bool", False,
+         "Use the On shots alone, for scans with no Off shots (no YAG off, no slowing off). "
+         "The gated On signal (ms.V) then takes the place of the On/Off ratio everywhere"),
         ("--", "X axis"),
         ("XSource", "Read x axis from", ["auto", "setpoint", "WM lock", "WM"], "auto",
          "auto: as the script - WM reading if it follows the scan (TCL-WM slope >= 800), "
@@ -42,7 +45,8 @@ class SetpointTab(ModeTab):
         ("SETfreq", "SET frequency (THz)", "float", 288.734637,
          "Laser frequency at SET; also sets the slowing wavelength for velocities"),
         ("showSET", "Mark SET", "bool", True),
-        ("RestFreq", "Rest frame resonance (THz)", "float", 542.808834, "Only for velocity"),
+        ("RestFreq", "Rest frame resonance (THz)", "float", 542.808834,
+         "Zero of the native x axis when it is the WM reading, and the zero velocity"),
         ("--", "Averaging and fit"),
         ("MA", "Moving average (points)", "int", 3),
         ("AvgSele", "Average passes of files", "text", "",
@@ -70,6 +74,13 @@ class SetpointTab(ModeTab):
         self.plot_tabs.setCurrentIndex(3)
 
     def check_scan(self, arrays):
+        if arrays["off"] is None:
+            try:
+                ignoring = self.settings()["IgnoreOff"]
+            except ValueError:
+                ignoring = False
+            if not ignoring:
+                return "has no Off shots - tick 'Ignore Off shots' to analyse the On shots alone"
         p = arrays["settings"]["output plugin"] or ""
         if "PGOutputPlugin" in p or "NullOutputPlugin" in p:
             return "doesn't look like a setpoint scan (%s)" % p.split(".")[-1]
@@ -86,7 +97,8 @@ class SetpointTab(ModeTab):
                 return r["X"], "TCL setpoint (V)", "V"
             if mode == "WM lock":
                 return r["X"]*1e3, "Relative frequency (MHz) to WM lock setpoint %.10g THz" % r["axis"]["offset"], "MHz"
-            return (r["X"] - ref)*1e6, "Relative frequency (MHz) to %.10g THz" % ref, "MHz"
+            return ((r["X"] - ref)*1e6,
+                    "Relative frequency (MHz) to rest frame resonance %s THz" % self.rest_text, "MHz")
         freq = EDM.SetpointToFreqTHz(r["X"], r["axis"], s["SET"], s["SETfreq"])
         if freq is None:
             raise ValueError("Can't work out frequencies of " + r["label"])
@@ -114,15 +126,28 @@ class SetpointTab(ModeTab):
             return s["SET"]*1e3     # as the script
         return (s["SETfreq"] - ref)*1e6
 
+    @staticmethod
+    def y_names(s):
+        """(axis label, short name) of the quantity analysed: the slowing On/Off
+        ratio, or the gated On signal when Off shots are ignored"""
+        if s["IgnoreOff"]:
+            return "Gated On signal (ms.V)", "On signal"
+        return "Slowing On/Off ratio", "ratio"
+
     # ------------------------------------------------------------ analysis
     def analyse(self, s):
+        if s["IgnoreOff"]:
+            print("Ignoring Off shots: analysing the gated On signal instead of the On/Off ratio")
         exclude = set(data.parse_ids(s["Exclude"]))
         scans = {}
         for label, arrays in self.scans.items():
             axis = EDM.SetpointScanAxis(arrays, s["fTHz"], s["XSource"], s["TCLcal"], s["TCLcalerr"],
                                         s["ManualTCL"])
+            if arrays["off"] is None and not s["IgnoreOff"]:
+                raise ValueError("%s has no Off shots - tick 'Ignore Off shots' to analyse the On shots alone"
+                                 % label)
             r = EDM.SetpointScanCurves(arrays, axis, s["SigStart"], s["SigEnd"], s["BkgStart"], s["BkgEnd"],
-                                       s["detector"])
+                                       s["detector"], IgnoreOff=s["IgnoreOff"])
             r["axis"] = axis
             r["label"] = label
             scans[label] = r
@@ -130,8 +155,10 @@ class SetpointTab(ModeTab):
                   ", TCL cal %.4g MHz/V" % axis["TCLconv"] if axis["mode"] == "setpoint" and axis["TCLconv"] is not None else "",
                   " (" + axis["note"] + ")" if axis["note"] else ""))
 
-        # Reference frequency for WM x axes: first point of the first WM scan
-        ref = next((r["X"][0] for r in scans.values() if r["axis"]["mode"] == "WM"), 0.)
+        # Reference frequency for WM x axes: the rest frame resonance, labelled
+        # as typed in its box (was the first point of the first WM scan)
+        ref = s["RestFreq"]
+        self.rest_text = self.form.raw("RestFreq").strip()
         for r in scans.values():
             r["x"], r["xlabel"], r["xunit"] = self.plot_x(r, s, ref)
         mixed = len({r["xunit"] for r in scans.values()}) > 1 or \
@@ -196,9 +223,9 @@ class SetpointTab(ModeTab):
         if fit is not None:
             f, e = fit["best fit"], fit["error"]
             unit = next(iter(scans.values()))["xunit"]
-            print("Gaussian fit to the %s ratio: centre = %.6g +- %.3g %s, FWHM = %.4g +- %.3g %s, "
+            print("Gaussian fit to the %s %s: centre = %.6g +- %.3g %s, FWHM = %.4g +- %.3g %s, "
                   "amplitude = %.4g +- %.3g, offset = %.4g +- %.3g%s" % (
-                      s["FitMode"], f[0], e[0], unit, fit["FWHM"], fit["FWHM err"], unit, f[2], e[2], f[3], e[3],
+                      s["FitMode"], self.y_names(s)[1], f[0], e[0], unit, fit["FWHM"], fit["FWHM err"], unit, f[2], e[2], f[3], e[3],
                       ", reduced chi^2 = %.3g" % fit["reduced chi2"] if np.isfinite(fit["reduced chi2"]) else ""))
             if not fit["ok"]:
                 print("  fit failed: " + fit["message"])
@@ -228,12 +255,13 @@ class SetpointTab(ModeTab):
                          "reduced chi2": fit["reduced chi2"], "ok": fit["ok"]})
         self.tables["fit"].set_rows(rows)
 
+        yname = "On signal (ms.V)" if self.last_settings["IgnoreOff"] else "ratio"
         st = self.results["stack"]
-        self.tables["binned"].set_rows([{"x (%s)" % unit: x, "ratio": y, "SEM": e, "points": int(n)}
+        self.tables["binned"].set_rows([{"x (%s)" % unit: x, yname: y, "SEM": e, "points": int(n)}
                                         for x, y, e, n in zip(st["bin x"], st["bin ratio"], st["bin err"], st["bin n"])])
         av = self.results["average"]
         self.tables["average"].set_rows([] if av is None else
-                                        [{"x (%s)" % unit: x, "ratio": y, "SEM": e}
+                                        [{"x (%s)" % unit: x, yname: y, "SEM": e}
                                          for x, y, e in zip(av["x"], av["ratio"], av["sem"])])
 
     # ------------------------------------------------------------ plots
@@ -253,11 +281,23 @@ class SetpointTab(ModeTab):
             return
         r = self.results["scans"][label]
         MA = max(1, min(self.last_settings["MA"], len(r["x"])))
+        title = self._title("%s, %s shots per point" % (label, self.scans[label]["settings"]["shotsPerPoint"]))
+        if self.last_settings["IgnoreOff"]:
+            ax = fig.add_subplot()
+            ax.errorbar(r["x"], r["on"], yerr=r["on err"], fmt=".", color=color(0), label="On")
+            ax.plot(tools.MovingAverage(MA, r["x"]), tools.MovingAverage(MA, r["on"]), color=color(1),
+                    label="Moving average of %d" % MA)
+            self._set_line(ax, r)
+            ax.set_xlabel(r["xlabel"])
+            ax.set_ylabel(self.y_names(self.last_settings)[0])
+            ax.set_title(title + "\nOff shots ignored")
+            ax.legend()
+            return
         ax1, ax2 = fig.subplots(2, 1, sharex=True)
         ax1.errorbar(r["x"], r["on"], yerr=r["on err"], fmt=".", color=color(0), label="On")
         ax1.errorbar(r["x"], r["off"], yerr=r["off err"], fmt=".", color=color(1), label="Off")
         ax1.set_ylabel("Gated LIF (ms.V)")
-        ax1.set_title(self._title("%s, %s shots per point" % (label, self.scans[label]["settings"]["shotsPerPoint"])))
+        ax1.set_title(title)
         ax1.legend()
         ax2.plot(r["x"], r["ratio"], color=color(0), label="On/Off")
         ax2.plot(tools.MovingAverage(MA, r["x"]), tools.MovingAverage(MA, r["ratio"]), color=color(1),
@@ -308,7 +348,7 @@ class SetpointTab(ModeTab):
                         color=color(0), alpha=0.3, linewidth=0, label="SEM")
         self._set_line(ax, scans[av["labels"][0]])
         ax.set_xlabel(scans[av["labels"][0]]["xlabel"])
-        ax.set_ylabel("Slowing On/Off ratio")
+        ax.set_ylabel(self.y_names(self.last_settings)[0])
         ax.set_title(self._title("averaged over passes of files " +
                                  ", ".join(sorted({data.label_id(l) for l in av["labels"]}))))
         ax.legend()
@@ -334,7 +374,7 @@ class SetpointTab(ModeTab):
                         f[0], e[0], fit["FWHM"], fit["FWHM err"], first["xunit"]))
         self._set_line(ax, first)
         ax.set_xlabel(first["xlabel"])
-        ax.set_ylabel("Slowing On/Off ratio")
+        ax.set_ylabel(self.y_names(self.last_settings)[0])
         ax.set_title(self._title("%d passes stacked, files %s" % (
             len(st["labels"]), ", ".join(sorted({data.label_id(l) for l in st["labels"]})))))
         ax.legend(fontsize=8)

@@ -255,14 +255,15 @@ class DataSelector(QtWidgets.QGroupBox):
     no IDs means all matching files, as sele = [] in the scripts."""
     load_requested = QtCore.Signal(list, bool)
 
-    def __init__(self, folder_getter, keyword, parent=None):
-        super().__init__("Data", parent)
+    def __init__(self, folder_getter, keyword, parent=None, title="Data", ext=".zip", passes=True):
+        super().__init__(title, parent)
         self.folder_getter = folder_getter
+        self.ext = ext
         self._syncing = False
         layout = QtWidgets.QGridLayout(self)
 
         self.keyword = QtWidgets.QLineEdit(keyword)
-        self.keyword.setToolTip("Files matching *keyword*.zip in the folder. Wildcards (*, ?) are allowed.")
+        self.keyword.setToolTip("Files matching *keyword*%s in the folder. Wildcards (*, ?) are allowed." % ext)
         self.keyword.editingFinished.connect(self.refresh)
         self.ids = QtWidgets.QLineEdit()
         self.ids.setPlaceholderText("empty = all matching files")
@@ -277,6 +278,7 @@ class DataSelector(QtWidgets.QGroupBox):
         layout.addWidget(QtWidgets.QLabel("File IDs"), 1, 0)
         layout.addWidget(self.ids, 1, 1)
         layout.addWidget(self.passes, 2, 0, 1, 2)
+        self.passes.setVisible(passes)
 
         self.list = QtWidgets.QListWidget()
         self.list.setMinimumHeight(90)
@@ -305,7 +307,7 @@ class DataSelector(QtWidgets.QGroupBox):
 
     def refresh(self):
         folder = self.folder_getter()
-        self.files = data.find_files(folder, self.keyword.text())
+        self.files = data.find_files(folder, self.keyword.text(), self.ext)
         self._syncing = True
         self.list.clear()
         for fid, path in self.files:
@@ -469,6 +471,21 @@ class PlotPage(QtWidgets.QWidget):
         self._add_header(label, spin)
         return spin
 
+    def add_dspin(self, name, label, minimum, maximum, value, decimals=2, step=1., suffix="", tip=""):
+        """A number box with decimals; the page redraws on Enter or the arrows"""
+        spin = QtWidgets.QDoubleSpinBox()
+        spin.setRange(minimum, maximum)
+        spin.setDecimals(decimals)
+        spin.setSingleStep(step)
+        spin.setValue(value)
+        spin.setSuffix(suffix)
+        spin.setKeyboardTracking(False)
+        spin.setToolTip(tip)
+        spin.valueChanged.connect(lambda _: self.refresh())
+        self.selectors[name] = spin
+        self._add_header(label, spin)
+        return spin
+
     def add_check(self, name, label, checked=False, tip=""):
         box = QtWidgets.QCheckBox(label)
         box.setChecked(checked)
@@ -477,6 +494,17 @@ class PlotPage(QtWidgets.QWidget):
         self.selectors[name] = box
         self._add_header("", box)
         return box
+
+    def add_text(self, name, label, placeholder="", tip="", width=160):
+        """A text box; the page redraws when Enter is pressed or the box is left"""
+        edit = QtWidgets.QLineEdit()
+        edit.setPlaceholderText(placeholder)
+        edit.setToolTip(tip)
+        edit.setMinimumWidth(width)
+        edit.editingFinished.connect(self.refresh)
+        self.selectors[name] = edit
+        self._add_header(label, edit)
+        return edit
 
     def set_items(self, name, items):
         """Fill a combo, keeping the current choice if it is still there"""
@@ -496,6 +524,8 @@ class PlotPage(QtWidgets.QWidget):
             return w.currentText()
         if isinstance(w, QtWidgets.QCheckBox):
             return w.isChecked()
+        if isinstance(w, QtWidgets.QLineEdit):
+            return w.text()
         return w.value()
 
     def refresh(self):
