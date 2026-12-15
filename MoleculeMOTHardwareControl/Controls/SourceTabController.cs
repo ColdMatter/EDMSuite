@@ -60,7 +60,12 @@ namespace MoleculeMOTHardwareControl.Controls
         private bool isAbsNormalized = false;
 
         private System.Windows.Forms.Timer readTimer;
-        
+
+        // The latest readings, for remote callers (pytweezer's source logger) without touching the DAQ.
+        private readonly object sourceParametersLock = new object();
+        private Dictionary<string, double> latestSourceParameters = new Dictionary<string, double>();
+        private DateTime latestSourceParametersTime = DateTime.MinValue;
+
         private static string logfilePath = (string)Environs.FileSystem.Paths["SourceLogPath"];
         private static string toffilePath = (string)Environs.FileSystem.Paths["ToFFilesPath"];
 
@@ -456,6 +461,28 @@ namespace MoleculeMOTHardwareControl.Controls
                 double heFlow = GetHeFlow();
                 double sf6Temp = GetSF6Temperature();
 
+                lock (sourceParametersLock)
+                {
+                    latestSourceParameters = new Dictionary<string, double>
+                    {
+                        { "source_pressure", sourcePressure },
+                        { "mot_pressure", MOTPressure },
+                        { "source_temp_c", sourceTemp },
+                        { "source_4k_1_k", sourceTemp2 },
+                        { "source_4k_2_k", sourceTemp3 },
+                        { "sf6_temp_c", sf6Temp },
+                        { "shield_40k_c", source40KTemp },
+                        { "shield_40k_k", source40KTemp2 },
+                        { "sf6_flow_sccm", sf6Flow },
+                        { "he_flow_sccm", heFlow },
+                        { "cryo_on", isCryoOn ? 1.0 : 0.0 },
+                        { "heater_on", isHeaterOn ? 1.0 : 0.0 },
+                        { "heater_40k_on", isHeaterOn40K ? 1.0 : 0.0 },
+                        { "heater_sf6_on", isHeaterOnSF6 ? 1.0 : 0.0 },
+                    };
+                    latestSourceParametersTime = DateTime.Now;
+                }
+
                 // If time of flight trigger events fails to come for 10 consecutive times, stop trying to show the traces.
                 if (tof_timeout_count >= flowTimeoutCount)
                 {
@@ -643,7 +670,21 @@ namespace MoleculeMOTHardwareControl.Controls
             }
         }
 
-        public void SetCryoState(bool state) 
+        /// <summary>
+        /// The latest source readings, plus "seconds_since_reading": how old they are.
+        /// Readings only update while the tab is reading, so callers should check the age.
+        /// </summary>
+        public Dictionary<string, double> GetSourceParameters()
+        {
+            lock (sourceParametersLock)
+            {
+                Dictionary<string, double> parameters = new Dictionary<string, double>(latestSourceParameters);
+                parameters["seconds_since_reading"] = (DateTime.Now - latestSourceParametersTime).TotalSeconds;
+                return parameters;
+            }
+        }
+
+        public void SetCryoState(bool state)
         {
             isCryoOn = state;
             lock (acquisition_lock)

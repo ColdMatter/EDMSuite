@@ -80,6 +80,11 @@ namespace MoleculeMOTHardwareControl
             return report;
         }
 
+        public Dictionary<string, double> GetSourceParameters()
+        {
+            return ((SourceTabController)tabs["General Hardware"]).GetSourceParameters();
+        }
+
         public void form_close()
         {
         }
