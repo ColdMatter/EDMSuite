@@ -79,7 +79,8 @@ public class Patterns : MOTMasterScript
 
         Parameters["tLambdaCoolingDuration"] = 300;
         Parameters["tLambdaLoadingDuration"] = 4000;
-        Parameters["tFreeFallDuration"] = 2000;
+        Parameters["tFreeFallDuration"] = 4000; // at least MOT2ShutterPreTime, or the shutter switches during loading
+        Parameters["MOT2ShutterPreTime"] = 4000; // TweezerChamberMOT2Shutter told to block this long before the loaded image
         Parameters["tImageExpo"] = 4000;
         Parameters["tTweezerDropDuration"] = 2000;
 
@@ -327,8 +328,9 @@ public class Patterns : MOTMasterScript
         // Tweezer Chamber CaF Light Shutter
         p.AddEdge("TweezerChamberMOTShutter", tBlueMOTRampEnd - 20000, true); //Shutter CaF light to tweezer chamber - OPEN
         p.AddEdge("TweezerChamberMOTShutter", Move2Start, false);
-        p.AddEdge("TweezerChamberMOT2Shutter", tTweezerImage, true); // block during the loaded image
-        p.AddEdge("TweezerChamberMOT2Shutter", tTweezerDrop, false);
+
+        p.AddEdge("TweezerChamberMOT2Shutter", tTweezerImage - (int)Parameters["MOT2ShutterPreTime"], true); // block during the loaded image
+        p.AddEdge("TweezerChamberMOT2Shutter", Move2Start, false);
 
         // Optical pumping
         p.DownPulse(OPStart, 0, (int)Parameters["OpticalPumpingDuration"], "BXOpticalPumpingSwitch");

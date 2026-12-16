@@ -17,9 +17,11 @@ public class Patterns : MOTMasterScript
     {
         Parameters = new Dictionary<string, object>();
         LoadGlobalParameters();
-        Parameters["PatternLength"] = 50000;
+        Parameters["PatternLength"] = 150000;
 
+        Parameters["tImage"] = 100000; // exposure start; MOT2ShutterPreTime can be at most this + TCLBlockStart
         Parameters["ShutterLeadTime"] = 27300; // TweezerChamberMOTShutter open before the exposure, ~as in CaFTweezer
+        Parameters["MOT2ShutterPreTime"] = 4000; // TweezerChamberMOT2Shutter told to block this long before the exposure, as in CaFTweezer
         Parameters["tImageExpo"] = 4000;
 
         Parameters["tLambdaCoolingF1minus"] = 97.28;
@@ -33,7 +35,7 @@ public class Patterns : MOTMasterScript
     public override Dictionary<string, List<List<double>>> GetDDSPattern()
     {
         Dictionary<string, List<List<double>>> p = new Dictionary<string, List<List<double>>>();
-        int imageStart = (int)Parameters["ShutterLeadTime"];
+        int imageStart = (int)Parameters["tImage"];
         int imageEnd = imageStart + (int)Parameters["tImageExpo"];
 
         AddImagingTones(p, "LightOff", 0, false);
@@ -72,7 +74,7 @@ public class Patterns : MOTMasterScript
     {
         PatternBuilder32 p = new PatternBuilder32();
         int patternStartBeforeQ = (int)Parameters["TCLBlockStart"];
-        int imageStart = (int)Parameters["ShutterLeadTime"];
+        int imageStart = (int)Parameters["tImage"];
         int expo = (int)Parameters["tImageExpo"];
         int imageEnd = imageStart + expo;
 
@@ -85,8 +87,11 @@ public class Patterns : MOTMasterScript
 
         p.Pulse(patternStartBeforeQ, imageStart, expo, "tHamCamTrig");
 
-        p.AddEdge("TweezerChamberMOTShutter", patternStartBeforeQ, true); // OPEN
+        p.AddEdge("TweezerChamberMOTShutter", patternStartBeforeQ + imageStart - (int)Parameters["ShutterLeadTime"], true); // OPEN
         p.AddEdge("TweezerChamberMOTShutter", patternStartBeforeQ + imageEnd, false);
+
+        p.AddEdge("TweezerChamberMOT2Shutter", patternStartBeforeQ + imageStart - (int)Parameters["MOT2ShutterPreTime"], true); // BLOCKED
+        p.AddEdge("TweezerChamberMOT2Shutter", patternStartBeforeQ + imageEnd, false);
 
         // CaF chamber MOT shutters CLOSED (high), as CaFTweezer holds them during transport, so only the
         // tweezer chamber is lit; reopened after the exposure, as they are between shots.
