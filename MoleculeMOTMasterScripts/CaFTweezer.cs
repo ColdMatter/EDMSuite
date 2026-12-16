@@ -81,6 +81,7 @@ public class Patterns : MOTMasterScript
         Parameters["tLambdaLoadingDuration"] = 4000;
         Parameters["tFreeFallDuration"] = 4000; // at least MOT2ShutterPreTime, or the shutter switches during loading
         Parameters["MOT2ShutterPreTime"] = 4000; // TweezerChamberMOT2Shutter told to block this long before the loaded image
+        Parameters["useMOT2Shutter"] = 1; // 0 = leave TweezerChamberMOT2Shutter open throughout
         Parameters["tImageExpo"] = 4000;
         Parameters["tTweezerDropDuration"] = 2000;
 
@@ -100,6 +101,7 @@ public class Patterns : MOTMasterScript
         Parameters["tLambdaImagingRelativeOffset"] = -0.3; // added to F1+ only, MHz
         Parameters["tLambdaImaging1Amp"] = 0.24;
         Parameters["tLambdaImaging2Amp"] = 0.1;
+        Parameters["tLambdaImagingAmpScale"] = 1.0; // multiplies both imaging amplitudes, keeping their ratio
 
         Parameters["tTweezerSetVVA0"] = 0.0;
         Parameters["tTweezerOffInFallOut"] = 0; // 1 = off, release the trap during fall out
@@ -183,7 +185,7 @@ public class Patterns : MOTMasterScript
 
         addDDSPattern(p, "tImage", tTweezerImage,
             (double)Parameters["tLambdaCoolingF1minus"] + (double)Parameters["tLambdaImagingGlobalOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaCoolingF1plus"] + (double)Parameters["tLambdaImagingGlobalOffset"] + (double)Parameters["tLambdaImagingRelativeOffset"],
-            (double)Parameters["tLambdaImaging1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["tLambdaImaging2Amp"]);
+            (double)Parameters["tLambdaImagingAmpScale"] * (double)Parameters["tLambdaImaging1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["tLambdaImagingAmpScale"] * (double)Parameters["tLambdaImaging2Amp"]);
         
         addDDSPattern(p, "tTweezerDrop", tTweezerDrop,
             (double)Parameters["tLambdaCoolingF1minus"] + (double)Parameters["tLambdaImagingGlobalOffset"], (double)Parameters["FreqCVB2"], (double)Parameters["FreqCVB3"], (double)Parameters["tLambdaCoolingF1plus"] + (double)Parameters["tLambdaImagingGlobalOffset"] + (double)Parameters["tLambdaImagingRelativeOffset"],
@@ -191,7 +193,7 @@ public class Patterns : MOTMasterScript
 
         addDDSPattern(p, "tTweezerBackground", tTweezerBackground,
             (double)Parameters["tLambdaCoolingF1minus"] + (double)Parameters["tLambdaImagingGlobalOffset"], (double)Parameters["MOTFreqDDS2"], (double)Parameters["MOTFreqDDS3"], (double)Parameters["tLambdaCoolingF1plus"] + (double)Parameters["tLambdaImagingGlobalOffset"] + (double)Parameters["tLambdaImagingRelativeOffset"],
-            (double)Parameters["tLambdaImaging1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["tLambdaImaging2Amp"]);
+            (double)Parameters["tLambdaImagingAmpScale"] * (double)Parameters["tLambdaImaging1Amp"], (double)Parameters["LightoffDDS2"], (double)Parameters["LightoffDDS3"], (double)Parameters["tLambdaImagingAmpScale"] * (double)Parameters["tLambdaImaging2Amp"]);
         
         return p;
     }
@@ -329,8 +331,11 @@ public class Patterns : MOTMasterScript
         p.AddEdge("TweezerChamberMOTShutter", tBlueMOTRampEnd - 20000, true); //Shutter CaF light to tweezer chamber - OPEN
         p.AddEdge("TweezerChamberMOTShutter", Move2Start, false);
 
-        p.AddEdge("TweezerChamberMOT2Shutter", tTweezerImage - (int)Parameters["MOT2ShutterPreTime"], true); // block during the loaded image
-        p.AddEdge("TweezerChamberMOT2Shutter", Move2Start, false);
+        if ((int)Parameters["useMOT2Shutter"] == 1)
+        {
+            p.AddEdge("TweezerChamberMOT2Shutter", tTweezerImage - (int)Parameters["MOT2ShutterPreTime"], true); // block during the loaded and background images
+            p.AddEdge("TweezerChamberMOT2Shutter", Move2Start, false);
+        }
 
         // Optical pumping
         p.DownPulse(OPStart, 0, (int)Parameters["OpticalPumpingDuration"], "BXOpticalPumpingSwitch");
