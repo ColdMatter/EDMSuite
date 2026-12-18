@@ -1,5 +1,5 @@
-"""Setpoint scans with slowing On/Off shots (TCL setpoint in V, or a WM lock
-scan in GHz from an offset), as setpointScan_batch_SL.py."""
+"""Setpoint scans with On/Off shots (TCL setpoint in V, or a WM lock scan in
+GHz from an offset), as setpointScan_batch_SL.py."""
 
 import numpy as np
 
@@ -9,13 +9,16 @@ from analysis_gui import data
 from analysis_gui.modes.base import ModeTab, color, show_message
 
 C_LIGHT = 299792458.
+# what the Average page shows
+Y_ONOFF, Y_RATIO, Y_DIFF = "On and Off", "On/Off ratio", "On-Off difference"
+Y_CHOICES = [Y_ONOFF, Y_RATIO, Y_DIFF]
 
 
 class SetpointTab(ModeTab):
     NAME = "Setpoint scan"
     KEY = "setpoint"
     KEYWORD = "setpoint"
-    DESCRIPTION = ("Setpoint scans with slowing On/Off shots: gated On/Off ratio against the "
+    DESCRIPTION = ("Setpoint scans with On/Off shots: gated On/Off ratio against the "
                    "TCL setpoint, WM lock frequency or WM reading, as setpointScan_batch_SL.py.")
     SETTINGS = [
         ("--", "Gates (ms)"),
@@ -55,6 +58,10 @@ class SetpointTab(ModeTab):
         ("BinWidth", "Bin width (x axis units)", "optfloat", None,
          "Width of the bins of the stacked data, in the units of the x axis (V, MHz or m/s). "
          "Blank: the scan step, so each scan point gets its own bin"),
+        ("YMode", "Show", Y_CHOICES, Y_ONOFF,
+         "What the Average and Stacked pages, their tables and the Gaussian fit use: the gated On and "
+         "Off signals (ms.V) as separate traces (each fitted), their On/Off ratio, or the On-Off "
+         "difference (ms.V). With 'Ignore Off shots': the On signal alone"),
         ("FitMode", "Gaussian fit to", ["binned", "moving average", "none"], "binned",
          "binned: weighted by the SEM of each bin; moving average: unweighted"),
     ]
@@ -65,8 +72,15 @@ class SetpointTab(ModeTab):
         page.add_combo("scan", "Scan")
         page = self.add_page("TCL-WM calibration", self.render_cal)
         page.add_combo("scan", "Scan")
-        self.add_page("Average", self.render_average)
-        self.add_page("Stacked", self.render_stacked)
+        for title, render in [("Average", self.render_average), ("Stacked", self.render_stacked)]:
+            page = self.add_page(title, render)
+            page.add_combo("y", "Show")
+            page.set_items("y", Y_CHOICES)
+            page.selectors["y"].setToolTip(
+                "Shortcut for the 'Show' setting (applies to both pages, the tables and the fit, and "
+                "runs the analysis again): the gated On and Off signals (ms.V) as separate traces, their "
+                "On/Off ratio, or the On-Off difference (ms.V)")
+            page.selectors["y"].currentTextChanged.connect(self._y_chosen)
         self.add_table("scans", "Scans")
         self.add_table("fit", "Gaussian fit")
         self.add_table("binned", "Binned data")
@@ -128,16 +142,66 @@ class SetpointTab(ModeTab):
 
     @staticmethod
     def y_names(s):
-        """(axis label, short name) of the quantity analysed: the slowing On/Off
-        ratio, or the gated On signal when Off shots are ignored"""
+        """(axis label, short name) of the quantity analysed (the 'Show'
+        setting), or the gated On signal when Off shots are ignored"""
         if s["IgnoreOff"]:
             return "Gated On signal (ms.V)", "On signal"
-        return "Slowing On/Off ratio", "ratio"
+        return {Y_ONOFF: ("Gated LIF (ms.V)", "On and Off signals"), Y_RATIO: ("On/Off ratio", "ratio"),
+                Y_DIFF: ("On-Off difference (ms.V)", "On-Off difference")}[s["YMode"]]
+
+    @staticmethod
+    def curves(r, s):
+        """{curve name: values} of one scan's curves r for the 'Show' setting"""
+        if s["IgnoreOff"]:
+            return {"On": r["on"]}
+        if s["YMode"] == Y_RATIO:
+            return {"On/Off": r["ratio"]}
+        if s["YMode"] == Y_DIFF:
+            return {"On-Off": r["on"] - r["off"]}
+        return {"On": r["on"], "Off": r["off"]}
+
+    @staticmethod
+    def columns(name, s):
+        """(value, error) column names of a curve in the Binned and Average
+        data tables. One curve: as before ("ratio" or "On signal (ms.V)", with
+        "SEM"); On and Off: "On gated LIF (ms.V)" with "... err", the pairs
+        the Deconvolution tab reads as On and Off shots."""
+        if s["IgnoreOff"]:
+            return "On signal (ms.V)", "SEM"
+        if s["YMode"] == Y_RATIO:
+            return "ratio", "SEM"
+        if s["YMode"] == Y_DIFF:
+            return "On-Off (ms.V)", "SEM"
+        return "%s gated LIF (ms.V)" % name, "%s gated LIF (ms.V) err" % name
+
+    def selector_items(self, name):
+        if name == "y":
+            return Y_CHOICES
+        return super().selector_items(name)
+
+    def _y_chosen(self, text):
+        """The pages' Show combos: change the setting and run again"""
+        if text and text in Y_CHOICES and text != self.form.raw("YMode"):
+            self.form.set_raw("YMode", text)
+            if self.scans:
+                self.run()
+
+    def update_pages(self):
+        # the pages' Show combos follow the setting the results were made with
+        if self.last_settings is not None:
+            for page in self.pages:
+                if "y" in page.selectors:
+                    combo = page.selectors["y"]
+                    combo.blockSignals(True)
+                    combo.setCurrentText(self.last_settings["YMode"])
+                    combo.blockSignals(False)
+        super().update_pages()
 
     # ------------------------------------------------------------ analysis
     def analyse(self, s):
         if s["IgnoreOff"]:
-            print("Ignoring Off shots: analysing the gated On signal instead of the On/Off ratio")
+            print("Ignoring Off shots: analysing the gated On signal instead of the %s" % self.y_names(
+                dict(s, IgnoreOff=False))[1])
         exclude = set(data.parse_ids(s["Exclude"]))
         scans = {}
         for label, arrays in self.scans.items():
@@ -178,10 +242,11 @@ class SetpointTab(ModeTab):
                 average_note = "Passes have different numbers of scan points: " + \
                     ", ".join("%s: %d" % (l, len(scans[l]["ratio"])) for l in avg_labels)
             else:
-                R = np.array([scans[l]["ratio"] for l in avg_labels])
-                Ravg, Rsem = EDM.MeanAndSEM(R, axis=0, ddof=1)
                 Xavg = np.mean([scans[l]["x"] for l in avg_labels], axis=0)
-                average = {"labels": avg_labels, "x": Xavg, "ratio": Ravg, "sem": Rsem}
+                average = {"labels": avg_labels, "x": Xavg, "curves": {}}
+                for name in self.curves(scans[avg_labels[0]], s):
+                    Y = np.array([self.curves(scans[l], s)[name] for l in avg_labels])
+                    average["curves"][name] = EDM.MeanAndSEM(Y, axis=0, ddof=1)
         else:
             average_note = "No scans to average"
 
@@ -192,12 +257,13 @@ class SetpointTab(ModeTab):
         if not stack_labels:
             raise ValueError("Every scan is excluded")
         Xs = np.concatenate([scans[l]["x"] for l in stack_labels])
-        Rs = np.concatenate([scans[l]["ratio"] for l in stack_labels])
         order = np.argsort(Xs, kind="stable")
-        Xs, Rs = Xs[order], Rs[order]
+        Xs = Xs[order]
         MA = max(1, min(s["MA"], len(Xs)))
-        stack = {"labels": stack_labels, "x": Xs, "ratio": Rs, "MA": MA,
-                 "ma x": tools.MovingAverage(MA, Xs), "ma ratio": tools.MovingAverage(MA, Rs)}
+        stack = {"labels": stack_labels, "x": Xs, "MA": MA, "ma x": tools.MovingAverage(MA, Xs), "curves": {}}
+        for name in self.curves(scans[stack_labels[0]], s):
+            Ys = np.concatenate([self.curves(scans[l], s)[name] for l in stack_labels])[order]
+            stack["curves"][name] = {"y": Ys, "ma y": tools.MovingAverage(MA, Ys)}
         width = s["BinWidth"]
         if width is None:
             # the scan step of the first scan
@@ -205,32 +271,36 @@ class SetpointTab(ModeTab):
             width = np.median(steps) if len(steps) else 1.
         if width <= 0:
             raise ValueError("Bin width has to be > 0")
-        bx, by, berr, bn = EDM.BinXY(Xs, Rs, width)
-        stack.update({"bin x": bx, "bin ratio": by, "bin err": berr, "bin n": bn, "bin width": width})
-
-        fit = None
-        if s["FitMode"] == "binned":
-            mask = np.isfinite(berr) & (berr > 0)
-            if np.sum(mask) > 4:
-                fit = EDM.GaussianPeakFit(bx[mask], by[mask], berr[mask])
-                fit["x"] = bx[mask]
-            else:
-                print("Too few bins with errors for a weighted fit (need > 4) - try a wider bin")
-        elif s["FitMode"] == "moving average":
-            if len(stack["ma x"]) > 4:
-                fit = EDM.GaussianPeakFit(stack["ma x"], stack["ma ratio"])
-                fit["x"] = stack["ma x"]
-        if fit is not None:
-            f, e = fit["best fit"], fit["error"]
-            unit = next(iter(scans.values()))["xunit"]
-            print("Gaussian fit to the %s %s: centre = %.6g +- %.3g %s, FWHM = %.4g +- %.3g %s, "
-                  "amplitude = %.4g +- %.3g, offset = %.4g +- %.3g%s" % (
-                      s["FitMode"], self.y_names(s)[1], f[0], e[0], unit, fit["FWHM"], fit["FWHM err"], unit, f[2], e[2], f[3], e[3],
-                      ", reduced chi^2 = %.3g" % fit["reduced chi2"] if np.isfinite(fit["reduced chi2"]) else ""))
-            if not fit["ok"]:
-                print("  fit failed: " + fit["message"])
+        stack["bin width"] = width
+        unit = next(iter(scans.values()))["xunit"]
+        fits = {}
+        for name, c in stack["curves"].items():
+            bx, by, berr, bn = EDM.BinXY(Xs, c["y"], width)
+            c.update({"bin x": bx, "bin y": by, "bin err": berr, "bin n": bn})
+            fit = None
+            if s["FitMode"] == "binned":
+                mask = np.isfinite(berr) & (berr > 0)
+                if np.sum(mask) > 4:
+                    fit = EDM.GaussianPeakFit(bx[mask], by[mask], berr[mask])
+                    fit["x"] = bx[mask]
+                else:
+                    print("Too few bins with errors for a weighted fit (need > 4) - try a wider bin")
+            elif s["FitMode"] == "moving average":
+                if len(stack["ma x"]) > 4:
+                    fit = EDM.GaussianPeakFit(stack["ma x"], c["ma y"])
+                    fit["x"] = stack["ma x"]
+            if fit is not None:
+                f, e = fit["best fit"], fit["error"]
+                print("Gaussian fit to the %s %s: centre = %.6g +- %.3g %s, FWHM = %.4g +- %.3g %s, "
+                      "amplitude = %.4g +- %.3g, offset = %.4g +- %.3g%s" % (
+                          s["FitMode"], name if len(stack["curves"]) > 1 else self.y_names(s)[1],
+                          f[0], e[0], unit, fit["FWHM"], fit["FWHM err"], unit, f[2], e[2], f[3], e[3],
+                          ", reduced chi^2 = %.3g" % fit["reduced chi2"] if np.isfinite(fit["reduced chi2"]) else ""))
+                if not fit["ok"]:
+                    print("  fit failed: " + fit["message"])
+                fits[name] = fit
         return {"scans": scans, "average": average, "average note": average_note, "stack": stack,
-                "fit": fit, "ref": ref, "mixed": mixed}
+                "fits": fits, "ref": ref, "mixed": mixed}
 
     def fill_tables(self):
         rows = []
@@ -244,25 +314,40 @@ class SetpointTab(ModeTab):
                          "note": a["note"]})
         self.tables["scans"].set_rows(rows)
 
-        fit = self.results["fit"]
+        s = self.last_settings
         unit = next(iter(self.results["scans"].values()))["xunit"]
         rows = []
-        if fit is not None:
+        for name, fit in self.results["fits"].items():
             f, e = fit["best fit"], fit["error"]
-            rows.append({"fit to": self.last_settings["FitMode"], "x unit": unit,
+            rows.append({"curve": name if len(self.results["fits"]) > 1 else self.y_names(s)[1],
+                         "fit to": s["FitMode"], "x unit": unit,
                          "centre": f[0], "centre err": e[0], "FWHM": fit["FWHM"], "FWHM err": fit["FWHM err"],
                          "amplitude": f[2], "amplitude err": e[2], "offset": f[3], "offset err": e[3],
                          "reduced chi2": fit["reduced chi2"], "ok": fit["ok"]})
         self.tables["fit"].set_rows(rows)
 
-        yname = "On signal (ms.V)" if self.last_settings["IgnoreOff"] else "ratio"
-        st = self.results["stack"]
-        self.tables["binned"].set_rows([{"x (%s)" % unit: x, yname: y, "SEM": e, "points": int(n)}
-                                        for x, y, e, n in zip(st["bin x"], st["bin ratio"], st["bin err"], st["bin n"])])
+        xcol = "x (%s)" % unit
+        curves = self.results["stack"]["curves"]
+        first = next(iter(curves.values()))
+        rows = []
+        for k in range(len(first["bin x"])):
+            row = {xcol: first["bin x"][k]}
+            for name, c in curves.items():
+                vcol, ecol = self.columns(name, s)
+                row[vcol], row[ecol] = c["bin y"][k], c["bin err"][k]
+            row["points"] = int(first["bin n"][k])
+            rows.append(row)
+        self.tables["binned"].set_rows(rows)
         av = self.results["average"]
-        self.tables["average"].set_rows([] if av is None else
-                                        [{"x (%s)" % unit: x, yname: y, "SEM": e}
-                                         for x, y, e in zip(av["x"], av["ratio"], av["sem"])])
+        rows = []
+        if av is not None:
+            for k in range(len(av["x"])):
+                row = {xcol: av["x"][k]}
+                for name, (y, e) in av["curves"].items():
+                    vcol, ecol = self.columns(name, s)
+                    row[vcol], row[ecol] = y[k], e[k]
+                rows.append(row)
+        self.tables["average"].set_rows(rows)
 
     # ------------------------------------------------------------ plots
     def _set_line(self, ax, r):
@@ -304,7 +389,7 @@ class SetpointTab(ModeTab):
                  label="Moving average of %d" % MA)
         self._set_line(ax2, r)
         ax2.set_xlabel(r["xlabel"])
-        ax2.set_ylabel("Slowing On/Off ratio")
+        ax2.set_ylabel("On/Off ratio")
         ax2.legend()
 
     def render_cal(self, page, fig):
@@ -340,41 +425,54 @@ class SetpointTab(ModeTab):
             show_message(fig, self.results["average note"])
             return
         scans = self.results["scans"]
+        s = self.last_settings
+        n = len(av["labels"])
         ax = fig.add_subplot()
         for l in av["labels"]:
-            ax.plot(scans[l]["x"], scans[l]["ratio"], color="grey", alpha=0.3, linewidth=0.8)
-        ax.plot(av["x"], av["ratio"], ".-", color=color(0), label="Mean of %d passes" % len(av["labels"]))
-        ax.fill_between(av["x"], av["ratio"] - av["sem"], av["ratio"] + av["sem"],
-                        color=color(0), alpha=0.3, linewidth=0, label="SEM")
+            for y in self.curves(scans[l], s).values():
+                ax.plot(scans[l]["x"], y, color="grey", alpha=0.3, linewidth=0.8)
+        for i, (name, (y, e)) in enumerate(av["curves"].items()):
+            ax.plot(av["x"], y, ".-", color=color(i), label="%s, mean of %d passes" % (name, n))
+            ax.fill_between(av["x"], y - e, y + e, color=color(i), alpha=0.3, linewidth=0,
+                            label="SEM" if i == 0 else None)
         self._set_line(ax, scans[av["labels"][0]])
         ax.set_xlabel(scans[av["labels"][0]]["xlabel"])
-        ax.set_ylabel(self.y_names(self.last_settings)[0])
+        ax.set_ylabel(self.y_names(s)[0])
         ax.set_title(self._title("averaged over passes of files " +
-                                 ", ".join(sorted({data.label_id(l) for l in av["labels"]}))))
+                                 ", ".join(sorted({data.label_id(l) for l in av["labels"]}))) +
+                     ("\nOff shots ignored: the On signal alone" if s["IgnoreOff"] else ""))
         ax.legend()
 
     def render_stacked(self, page, fig):
         st = self.results["stack"]
         scans = self.results["scans"]
+        s = self.last_settings
         first = scans[st["labels"][0]]
+        unit = first["xunit"]
+        curves = st["curves"]
+        one = len(curves) == 1
         ax = fig.add_subplot()
-        ax.plot(st["x"], st["ratio"], ".", color="0.7", markersize=3, label="All points")
-        ax.plot(st["ma x"], st["ma ratio"], color=color(2), linewidth=1,
-                label="Moving average of %d" % st["MA"])
-        ax.plot(st["bin x"], st["bin ratio"], ".-", color=color(0),
-                label="Bins of %.3g %s" % (st["bin width"], first["xunit"]))
-        ax.fill_between(st["bin x"], st["bin ratio"] - st["bin err"], st["bin ratio"] + st["bin err"],
-                        color=color(0), alpha=0.3, linewidth=0, label="SEM")
-        fit = self.results["fit"]
-        if fit is not None and np.all(np.isfinite(fit["best fit"])):
-            span = np.linspace(np.min(fit["x"]), np.max(fit["x"]), 1000)
-            f, e = fit["best fit"], fit["error"]
-            ax.plot(span, tools.Gaussian(span, *f), color=color(1),
-                    label="Gaussian fit: centre %.5g ± %.2g, FWHM %.4g ± %.2g %s" % (
-                        f[0], e[0], fit["FWHM"], fit["FWHM err"], first["xunit"]))
+        for i, (name, c) in enumerate(curves.items()):
+            # one curve: the colours as before; On and Off: one colour each
+            pts, ma, bins, fitc = ("0.7", color(2), color(0), color(1)) if one else (color(i),)*4
+            pre = "" if one else name + ": "
+            ax.plot(st["x"], c["y"], ".", color=pts, markersize=3, alpha=1 if one else 0.3,
+                    label=pre + "all points")
+            ax.plot(st["ma x"], c["ma y"], color=ma, linewidth=1, linestyle="-" if one else ":",
+                    label=pre + "moving average of %d" % st["MA"])
+            ax.plot(c["bin x"], c["bin y"], ".-", color=bins, label=pre + "bins of %.3g %s" % (st["bin width"], unit))
+            ax.fill_between(c["bin x"], c["bin y"] - c["bin err"], c["bin y"] + c["bin err"],
+                            color=bins, alpha=0.3, linewidth=0, label="SEM" if i == 0 else None)
+            fit = self.results["fits"].get(name)
+            if fit is not None and np.all(np.isfinite(fit["best fit"])):
+                span = np.linspace(np.min(fit["x"]), np.max(fit["x"]), 1000)
+                f, e = fit["best fit"], fit["error"]
+                ax.plot(span, tools.Gaussian(span, *f), color=fitc, linestyle="-" if one else "--",
+                        label=pre + "Gaussian fit: centre %.5g ± %.2g, FWHM %.4g ± %.2g %s" % (
+                            f[0], e[0], fit["FWHM"], fit["FWHM err"], unit))
         self._set_line(ax, first)
         ax.set_xlabel(first["xlabel"])
-        ax.set_ylabel(self.y_names(self.last_settings)[0])
+        ax.set_ylabel(self.y_names(s)[0])
         ax.set_title(self._title("%d passes stacked, files %s" % (
             len(st["labels"]), ", ".join(sorted({data.label_id(l) for l in st["labels"]})))))
         ax.legend(fontsize=8)

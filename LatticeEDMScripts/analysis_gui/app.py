@@ -11,6 +11,7 @@ ORG, APP = "LatticeEDM", "AnalysisGUI"
 
 
 class MainWindow(QtWidgets.QMainWindow):
+    DEFAULT_SIZE = (1200, 900)      # the first time, and when a saved size is bigger than the screen
 
     def __init__(self, log, qsettings=None):
         super().__init__()
@@ -90,12 +91,35 @@ class MainWindow(QtWidgets.QMainWindow):
         if geometry is not None:
             self.restoreGeometry(geometry)
         else:
-            self.resize(1500, 950)
+            self.resize(*self.DEFAULT_SIZE)
+        self.fit_to_screen()
         state = self.qsettings.value("state")
         if state is not None:
             self.restoreState(state)
         self.tabs.setCurrentIndex(int(self.qsettings.value("tab", 0) or 0))
         self.folder_changed()
+
+    def fit_to_screen(self):
+        """Keep the window on its screen: a saved size larger than the screen
+        (e.g. from when a page's controls made the window very wide) goes
+        back to the default size, and the window is moved back onto it"""
+        screen = QtWidgets.QApplication.screenAt(self.frameGeometry().center()) or \
+            QtWidgets.QApplication.primaryScreen()
+        if screen is None or self.isMaximized() or self.isFullScreen():
+            return
+        avail = screen.availableGeometry()
+        width, height = self.width(), self.height()
+        if width > avail.width():
+            width = min(self.DEFAULT_SIZE[0], avail.width())
+        if height > avail.height():
+            height = min(self.DEFAULT_SIZE[1], avail.height())
+        if (width, height) != (self.width(), self.height()):
+            self.resize(width, height)
+        frame = self.frameGeometry()
+        x = min(max(frame.left(), avail.left()), avail.right() + 1 - frame.width())
+        y = min(max(frame.top(), avail.top()), avail.bottom() + 1 - frame.height())
+        if (x, y) != (frame.left(), frame.top()):
+            self.move(max(x, avail.left()), max(y, avail.top()))
 
     def folder_text(self):
         return os.path.normpath(self.folder.text().strip()) if self.folder.text().strip() else ""

@@ -95,9 +95,9 @@ def test_setpoint_tab(make_tab, xaxis):
                                   "XAxis": xaxis})
     assert all(s["axis"]["mode"] == "setpoint" for s in r["scans"].values())
     assert r["average"] is not None and len(r["average"]["x"]) == 21
-    assert len(r["stack"]["bin x"]) == 21   # auto bin width = scan step
+    assert len(r["stack"]["curves"]["On"]["bin x"]) == 21   # auto bin width = scan step
     if xaxis == "native":
-        assert r["fit"]["best fit"][0] == pytest.approx(0.2, abs=0.02)
+        assert r["fits"]["On"]["best fit"][0] == pytest.approx(0.2, abs=0.02)   # default: On and Off
 
 
 def test_setpoint_tab_wm_lock(make_tab):
@@ -133,7 +133,8 @@ def test_setpoint_tab_no_off_shots(make_tab):
     tab.messages.clear()
     r = run_and_draw(tab, scans, dict(gates, IgnoreOff=True))
     assert tab.check_scan(scans["005_0"]) == ""
-    assert r["fit"]["best fit"][0] == pytest.approx(0.2, abs=0.02)
+    assert list(r["fits"]) == ["On"]
+    assert r["fits"]["On"]["best fit"][0] == pytest.approx(0.2, abs=0.02)
     assert "On signal (ms.V)" in tab.tables["binned"].rows[0]
 
 def test_slowing_tab(make_tab):
@@ -194,3 +195,78 @@ def test_settings_errors_are_reported(make_tab):
     tab.form.set_raw("SigStart", "abc")
     tab.run()
     assert tab.messages and "Signal start" in str(tab.messages[0])
+
+
+def test_setpoint_average_choices(make_tab):
+    """'Show': gated On and Off traces by default, or their ratio, or their difference - on the
+    Average and Stacked pages, their tables and the Gaussian fits alike"""
+    from analysis_gui.modes.setpoint import SetpointTab, Y_ONOFF, Y_RATIO, Y_DIFF
+    sp = np.linspace(-1, 1, 21)
+    scans = {}
+    for k in range(3):
+        on = 2*(1 - 0.3*np.exp(-(sp - 0.2)**2/(2*0.1**2)))
+        off = 2.5 - 0.5*np.exp(-(sp + 0.3)**2/(2*0.1**2))
+        scans["004_%d" % k] = onoff_scan(on, off, sp, noise=0.01, seed=k, wm=np.full(21, 270.26))
+    tab = make_tab(SetpointTab)
+    r = run_and_draw(tab, scans, {"SigStart": 20, "SigEnd": 30, "BkgStart": 60, "BkgEnd": 70})
+    assert tab.last_settings["YMode"] == Y_ONOFF
+    avg, stacked = [[p for p in tab.pages if p.title == t][0] for t in ("Average", "Stacked")]
+    # On and Off: two curves, each binned and fitted
+    assert list(r["average"]["curves"]) == list(r["stack"]["curves"]) == list(r["fits"]) == ["On", "Off"]
+    assert r["fits"]["On"]["best fit"][0] == pytest.approx(0.2, abs=0.02)
+    assert r["fits"]["Off"]["best fit"][0] == pytest.approx(-0.3, abs=0.02)
+    assert [row["curve"] for row in tab.tables["fit"].rows] == ["On", "Off"]
+    for t in ("binned", "average"):
+        row = tab.tables[t].rows[0]
+        assert {"On gated LIF (ms.V)", "On gated LIF (ms.V) err", "Off gated LIF (ms.V)",
+                "Off gated LIF (ms.V) err"} <= set(row)
+    ax = avg.figure.axes[0]
+    assert [t.get_text() for t in ax.get_legend().get_texts() if t.get_text() != "SET"] == \
+        ["On, mean of 3 passes", "SEM", "Off, mean of 3 passes"]
+    assert ax.get_ylabel() == "Gated LIF (ms.V)"
+    on_mean, _ = r["average"]["curves"]["On"]
+    off_mean, _ = r["average"]["curves"]["Off"]
+    # the page shortcut changes the setting, runs again, and both pages follow
+    for mode, key, ylabel, col in [(Y_RATIO, "On/Off", "On/Off ratio", "ratio"),
+                                   (Y_DIFF, "On-Off", "On-Off difference (ms.V)", "On-Off (ms.V)")]:
+        avg.selectors["y"].setCurrentText(mode)
+        assert not tab.messages, tab.messages
+        r = tab.results
+        assert tab.form.raw("YMode") == mode and stacked.value("y") == mode
+        assert list(r["average"]["curves"]) == list(r["fits"]) == [key]
+        y, _ = r["average"]["curves"][key]
+        np.testing.assert_allclose(y, on_mean/off_mean if mode == Y_RATIO else on_mean - off_mean,
+                                   rtol=0.05 if mode == Y_RATIO else 1e-10)
+        for t in ("binned", "average"):
+            assert {col, "SEM"} <= set(tab.tables[t].rows[0])
+        assert tab.tables["average"].rows[0][col] == pytest.approx(y[0])
+        for page in (avg, stacked):
+            page.refresh()
+            assert page.last_error is None, page.last_error
+            assert page.figure.axes[0].get_ylabel() == ylabel
+    assert r["fits"][key]["best fit"][0] == pytest.approx(0.2, abs=0.05)   # On-Off: the On dip dominates
+    # the choice is a setting: remembered
+    tab.save()
+    assert make_tab(SetpointTab).form.raw("YMode") == Y_DIFF
+
+
+def test_setpoint_average_no_off_shots(make_tab):
+    from analysis_gui.modes.setpoint import SetpointTab, Y_RATIO
+    sp = np.linspace(-1, 1, 21)
+    scans = {}
+    for k in range(2):
+        scans["005_%d" % k] = onoff_scan(np.full(21, 2.), np.full(21, 2.), sp, noise=0.01, seed=k)
+        scans["005_%d" % k]["off"] = scans["005_%d" % k]["time off"] = None
+    tab = make_tab(SetpointTab)
+    run_and_draw(tab, scans, {"SigStart": 20, "SigEnd": 30, "BkgStart": 60, "BkgEnd": 70, "IgnoreOff": True,
+                              "FitMode": "none"})
+    page = [p for p in tab.pages if p.title == "Average"][0]
+    for mode in [Y_RATIO, "On and Off"]:
+        page.selectors["y"].setCurrentText(mode)
+        page.refresh()
+        assert page.last_error is None, page.last_error
+        ax = page.figure.axes[0]
+        assert ax.get_ylabel() == "Gated On signal (ms.V)"
+        assert [t.get_text() for t in ax.get_legend().get_texts() if t.get_text() != "SET"] == \
+            ["On, mean of 2 passes", "SEM"]
+        assert set(tab.tables["average"].rows[0]) == {"x (V)", "On signal (ms.V)", "SEM"}   # as before

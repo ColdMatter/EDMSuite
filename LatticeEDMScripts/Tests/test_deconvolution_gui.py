@@ -442,3 +442,103 @@ def test_comparison_off_average(make_tab, tmp_path, monkeypatch):
     assert [t.get_text() for t in page.figure.axes[1].get_legend().get_texts()] == names
     assert not any("Off mean deconvolved" in r for r in tab.tables["comparison"].rows)
     page.selectors["off mean"].setChecked(True)
+
+
+# ------------------------------------------------------------------ ScanMaster (.zip) files
+
+def fake_slowing_scans(centre_shift=0.05, width=0.2, ids=("011", "012"), passes=3):
+    """{label: arrays} of 4-shot setpoint scans, as slowing_csv makes, with their file paths"""
+    sp = np.linspace(-1.7, -0.7, 30)
+    scans = {}
+    for fid in ids:
+        for k in range(passes):
+            off = 2*np.exp(-4*np.log(2)*(sp + 1.0)**2/width**2)
+            on = 1.8*np.exp(-4*np.log(2)*(sp + 1.0 + centre_shift)**2/width**2)
+            a = four_shot_scan(on, off, sp, noise=0.01, seed=k)
+            a["file"] = "C:/data/%s_angledProbe.zip" % fid
+            scans["%s_%d" % (fid, k)] = a
+    return scans
+
+
+ZIP_S = {"SigStart": 20., "SigEnd": 30., "UseSetpoint": True, "fTHz": 542, "Resonance": 542.809124,
+         "CalTCLconv": -133.9}
+
+
+def test_zip_spectra_match_slowing_export(make_tab, tmp_path, monkeypatch):
+    """Spectra straight from the scans are the Slowing tab's Group gated TOFs export"""
+    from analysis_gui.modes.slowing import SlowingTab
+    from analysis_gui.modes.deconvolution import parse_spectra, spectra_from_scans
+    scans = fake_slowing_scans()
+    tab = make_tab(SlowingTab)
+    run_and_draw(tab, scans, {"SigStart": 20, "SigEnd": 30, "CalRestSP": "-1.7"})
+    export(tab.tables["tofs"], tmp_path / "x.csv", monkeypatch)
+    csv = parse_spectra(str(tmp_path / "x.csv"))
+    zipped, problems = spectra_from_scans(scans, ZIP_S, -1.7)
+    assert not problems
+    assert [s["name"] for s in zipped] == ["011_angledProbe", "012_angledProbe"]
+    for c, z in zip(csv, zipped):
+        np.testing.assert_allclose(z["x"], c["x"], rtol=1e-9)
+        for sig, csig in (("gated TOF", "gated TOF"), ("normalised", "normalised")):
+            for shot in ("On", "Off"):
+                for k in range(2):
+                    np.testing.assert_allclose(z["signals"][sig][shot][k], c["signals"][csig][shot][k], rtol=1e-6)
+    # relative frequency from the setpoints: (setpoint - zero setpoint) x TCL calibration
+    sp = np.sort(scans["011_0"]["scan params"])
+    np.testing.assert_allclose(np.sort(zipped[0]["x"]), np.sort((sp + 1.7)*-133.9), rtol=1e-9)
+    # a group averages files; a single scan gets the errors over its shots
+    grouped, _ = spectra_from_scans(scans, ZIP_S, -1.7, "011+012")
+    assert [s["name"] for s in grouped] == ["011+012"] and len(grouped[0]["scans"]) == 6
+    single, _ = spectra_from_scans({"011_0": scans["011_0"]}, ZIP_S, -1.7)
+    assert np.all(single[0]["signals"]["gated TOF"]["On"][1] > 0)
+
+
+def test_deconvolution_tab_zip(make_tab, tmp_path, monkeypatch, app):
+    """The panels switched to ScanMaster files load them in the background and every page draws"""
+    from analysis_gui import data
+    from analysis_gui.modes.deconvolution import DeconvolutionTab
+    fakes = {"perp": fake_slowing_scans(centre_shift=0, width=0.08, ids=("001",)),
+             "angled": fake_slowing_scans(ids=("002", "003"))}
+    by_id = {}
+    for role, scans in fakes.items():
+        for label, a in scans.items():
+            by_id.setdefault(data.label_id(label), []).append(a)
+    for name in ["001_perpProbe.zip", "002_angledProbe.zip", "003_angledProbe.zip", "004_other.csv"]:
+        (tmp_path / name).write_bytes(b"")
+    monkeypatch.setattr(data, "read_file", lambda path, passes: (by_id[data.file_id(path)], False))
+    tab = make_tab(DeconvolutionTab)
+    assert not tab.zip_box.isVisibleTo(tab)                  # CSV panels by default
+    for role in ("perp", "angled"):
+        tab.file_types[role].setCurrentIndex(1)
+        assert tab.selectors[role].ext == ".zip"
+    assert tab.zip_box.isVisibleTo(tab)
+    assert [f for f, _ in tab.selectors["angled"].files] == ["002", "003"]
+    tab.zip_form.set_raw("SigStart", 20)
+    tab.zip_form.set_raw("SigEnd", 30)
+    tab.zip_form.set_raw("perpRestSP", -1.0)
+    for role in ("perp", "angled"):
+        tab.selectors[role]._load()
+        tab.workers[role].wait(10000)
+        for _ in range(5):
+            app.processEvents()
+        assert tab.workers[role] is None
+    assert list(tab.spectra["perp"]) == ["001_angledProbe"]
+    assert list(tab.spectra["angled"]) == ["002_angledProbe", "003_angledProbe"]
+    assert not tab.messages, tab.messages
+    for page in tab.pages:
+        page.refresh(); assert page.last_error is None, page.title + "\n" + str(page.last_error)
+    # groups and settings are applied to the loaded scans at once
+    tab.group_texts["angled"].setText("002+003")
+    tab.group_texts["angled"].editingFinished.emit()
+    assert list(tab.spectra["angled"]) == ["002+003"]
+    before = tab.spectra["perp"]["001_angledProbe"]["signals"]["gated TOF"]["Off"][0].copy()
+    tab.zip_form.set_raw("SigEnd", 25)
+    tab.zip_form.changed.emit()
+    assert not np.allclose(tab.spectra["perp"]["001_angledProbe"]["signals"]["gated TOF"]["Off"][0], before)
+    # the choice is remembered
+    tab.save()
+    again = make_tab(DeconvolutionTab)
+    assert again.is_zip("angled") and again.selectors["angled"].ext == ".zip"
+    assert again.group_texts["angled"].text() == "002+003"
+    # back to CSV
+    tab.file_types["angled"].setCurrentIndex(0)
+    assert tab.selectors["angled"].ext == ".csv" and [f for f, _ in tab.selectors["angled"].files] == []

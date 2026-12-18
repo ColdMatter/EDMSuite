@@ -263,7 +263,7 @@ class DataSelector(QtWidgets.QGroupBox):
         layout = QtWidgets.QGridLayout(self)
 
         self.keyword = QtWidgets.QLineEdit(keyword)
-        self.keyword.setToolTip("Files matching *keyword*%s in the folder. Wildcards (*, ?) are allowed." % ext)
+        self._keyword_tip()
         self.keyword.editingFinished.connect(self.refresh)
         self.ids = QtWidgets.QLineEdit()
         self.ids.setPlaceholderText("empty = all matching files")
@@ -279,11 +279,15 @@ class DataSelector(QtWidgets.QGroupBox):
         layout.addWidget(self.ids, 1, 1)
         layout.addWidget(self.passes, 2, 0, 1, 2)
         self.passes.setVisible(passes)
+        # rows a tab can add below the keyword and IDs (add_row); empty by default
+        self.extra = QtWidgets.QFormLayout()
+        self.extra.setContentsMargins(0, 0, 0, 0)
+        layout.addLayout(self.extra, 3, 0, 1, 2)
 
         self.list = QtWidgets.QListWidget()
         self.list.setMinimumHeight(90)
         self.list.itemChanged.connect(self._item_changed)
-        layout.addWidget(self.list, 3, 0, 1, 2)
+        layout.addWidget(self.list, 4, 0, 1, 2)
 
         buttons = QtWidgets.QHBoxLayout()
         self.find_button = QtWidgets.QPushButton("Find files")
@@ -296,14 +300,28 @@ class DataSelector(QtWidgets.QGroupBox):
         buttons.addWidget(self.find_button)
         buttons.addWidget(self.load_button)
         buttons.addWidget(self.cancel_button)
-        layout.addLayout(buttons, 4, 0, 1, 2)
+        layout.addLayout(buttons, 5, 0, 1, 2)
         self.progress = QtWidgets.QProgressBar()
         self.progress.setVisible(False)
-        layout.addWidget(self.progress, 5, 0, 1, 2)
+        layout.addWidget(self.progress, 6, 0, 1, 2)
         self.status = QtWidgets.QLabel("")
         self.status.setWordWrap(True)
-        layout.addWidget(self.status, 6, 0, 1, 2)
+        layout.addWidget(self.status, 7, 0, 1, 2)
         self.files = []
+
+    def _keyword_tip(self):
+        self.keyword.setToolTip("Files matching *keyword*%s in the folder. Wildcards (*, ?) are allowed."
+                                % self.ext)
+
+    def add_row(self, label, widget):
+        """Another field below the keyword and file IDs"""
+        self.extra.addRow(label, widget)
+
+    def set_ext(self, ext):
+        """Look for files with another extension (e.g. .csv or .zip) and list them"""
+        self.ext = ext
+        self._keyword_tip()
+        self.refresh()
 
     def refresh(self):
         folder = self.folder_getter()
@@ -393,6 +411,72 @@ class DataSelector(QtWidgets.QGroupBox):
 
 # ------------------------------------------------------------------ plot page
 
+class FlowLayout(QtWidgets.QLayout):
+    """Lays its items out left to right, starting a new line when the next
+    one doesn't fit, so a row of controls never sets the window's minimum
+    width (Qt's flow layout example)."""
+
+    def __init__(self, parent=None, spacing=6):
+        super().__init__(parent)
+        self._items = []
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setSpacing(spacing)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, index):
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index):
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self):
+        return QtCore.Qt.Orientations(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._do_layout(QtCore.QRect(0, 0, width, 0), True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do_layout(rect, False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QtCore.QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        return size + QtCore.QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def _do_layout(self, rect, test_only):
+        m = self.contentsMargins()
+        area = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x, y, line_height = area.x(), area.y(), 0
+        for item in self._items:
+            if item.widget() is not None and not item.widget().isVisibleTo(item.widget().parentWidget()):
+                continue
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self.spacing()
+            if next_x - self.spacing() > area.right() + 1 and line_height > 0:
+                x, y = area.x(), y + line_height + self.spacing()
+                next_x = x + hint.width() + self.spacing()
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QtCore.QRect(QtCore.QPoint(x, y), hint))
+            x = next_x
+            line_height = max(line_height, hint.height())
+        return y + line_height - rect.y() + m.bottom()
+
+
 class PlotPage(QtWidgets.QWidget):
     """One matplotlib figure with its toolbar and optional selectors above it.
     render(page, figure) draws the figure; it is called when the page is shown
@@ -408,9 +492,10 @@ class PlotPage(QtWidgets.QWidget):
         self.arrows = {}
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
-        self.header = QtWidgets.QHBoxLayout()
-        self.header.addStretch()
-        layout.addLayout(self.header)
+        # the controls above the figure wrap onto more lines in a narrow window
+        self.header_widget = QtWidgets.QWidget()
+        self.header = FlowLayout(self.header_widget)
+        layout.addWidget(self.header_widget)
         self.figure = Figure(constrained_layout=True)
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.toolbar = NavigationToolbar2QT(self.canvas, self)
@@ -418,10 +503,15 @@ class PlotPage(QtWidgets.QWidget):
         layout.addWidget(self.canvas, 1)
 
     def _add_header(self, label, widget):
-        # before the stretch, which stays last
+        """A control above the figure, kept on one line with its label"""
         if label:
-            self.header.insertWidget(self.header.count() - 1, QtWidgets.QLabel(label))
-        self.header.insertWidget(self.header.count() - 1, widget)
+            pair = QtWidgets.QWidget()
+            row = QtWidgets.QHBoxLayout(pair)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(QtWidgets.QLabel(label))
+            row.addWidget(widget)
+            widget = pair
+        self.header.addWidget(widget)
 
     def add_combo(self, name, label, arrows=False):
         """A combo box; with arrows, also previous/next buttons beside it"""

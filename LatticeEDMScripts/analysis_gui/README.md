@@ -83,6 +83,15 @@ The numbers are the same as the scripts' except here:
   last file's). Stacked data are binned on the plotted x axis, in its units, with
   bins centred on the scan points. The default bin width is the scan step.
   *Exclude scans* also applies to the average over passes.
+  *Show* (in the settings, and as a shortcut above the Average and Stacked
+  pages, which runs the analysis again) picks what is averaged, stacked,
+  binned and fitted: the gated On and Off signals as separate traces
+  (default; each gets its own Gaussian fit), their On/Off ratio, or the
+  On-Off difference (ms.V). The Average and Binned data tables follow it:
+  `ratio`/`SEM` or `On-Off (ms.V)`/`SEM` for one curve, and
+  `On gated LIF (ms.V)`, `... err`, `Off gated LIF (ms.V)`, `... err` for
+  On and Off (read by the Deconvolution tab as On and Off shots). The Gaussian
+  fit table has a row per curve.
   *Ignore Off shots* analyses scans with no Off shots (no YAG off, no slowing
   off): the gated On signal (ms.V) takes the place of the On/Off ratio in every
   plot, table and fit. Without it, such a scan stops with a message saying so.
@@ -109,13 +118,24 @@ The numbers are the same as the scripts' except here:
   positions in the default order (1 = first) or group names (the start is
   enough), comma-separated, e.g. `3, 1` or `013, 011`; groups not listed
   follow in their usual order. Press Enter to apply.
-* **Deconvolution analysis**: no settings - two data panels load CSV files
+* **Deconvolution analysis**: no Run button - two data panels load CSV files
   (keywords `perpProbe` and `angledProbe`) exported by the other tabs, e.g.
   Slowing (4-shot) > Group gated TOFs. x is the `relativeFreq (MHz)` column
   (or `x (MHz)`); On/Off column pairs (`On gated TOF`/`Off gated TOF`,
   `On normalised`/...) are the On and Off shots, with their `err` columns;
   a CSV without them gives one curve per other numeric column (error `SEM`).
-  Files with `type`/`file IDs` columns give one spectrum per group. Pages:
+  Files with `type`/`file IDs` columns give one spectrum per group.
+  *Files* on each panel switches it to **ScanMaster scans (.zip)**: 4-shot
+  scans are read directly (in the background, as the other tabs) and turned
+  into the same spectra as Slowing (4-shot) > Group gated TOFs: gated TOFs
+  (YAG On - YAG Off) in the gate of the *ScanMaster scans* box, the passes of
+  each file averaged with their standard errors (a single scan gets the
+  error over its shots), normalised to the Off fit, against the relative
+  frequency (setpoint - zero setpoint) x TCL calibration (or from the WM).
+  Each panel has its own zero setpoint; the perpendicular one only matters
+  with *Centre kernel at 0 MHz* unticked. *Groups* averages files together
+  (`004+005, 012`); empty gives one spectrum per file. Changing a setting
+  or the groups updates the spectra without reading the files again. Pages:
   PerpProbeSpectrum, AngledProbeSpectrum (On/Off shots) and Overlay (both
   angled curves and one perpendicular curve, optionally normalised to peak);
   the Overlay data table holds what is plotted, for export.

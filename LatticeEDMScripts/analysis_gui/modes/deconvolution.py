@@ -1,22 +1,27 @@
 """Deconvolution analysis: spectra taken with the probe perpendicular to the
 molecular beam and at an angle to it, read back from CSV files exported by the
 other tabs (e.g. Slowing (4-shot) > Group gated TOFs, with its relativeFreq
-(MHz) column), plotted against the relative probe frequency and overlaid.
+(MHz) column) or straight from 4-shot ScanMaster scans (.zip, processed as
+that export), plotted against the relative probe frequency and overlaid.
 
-Unlike the other tabs there are no settings, groups or Run button: each of the
-two data panels loads its CSV files and the pages update at once."""
+Unlike the other tabs there is no Run button: each of the two data panels
+loads its files and the pages update at once (and again when a ScanMaster
+setting changes)."""
 
 import csv
 import math
 import os
 import re
 import textwrap
+import traceback
 
 import numpy as np
 from qtpy import QtCore, QtWidgets
 
+import LatticeEDM_analysis_library as EDM
+from analysis_gui import data
 from analysis_gui.modes.base import color
-from analysis_gui.widgets import DataSelector, PlotPage, ResultsTable, show_message
+from analysis_gui.widgets import DataSelector, PlotPage, ResultsTable, SettingsForm, show_message
 
 XLABEL = "Relative frequency (MHz)"
 # the Deconvolution page's signal choices
@@ -129,6 +134,101 @@ def parse_spectra(path):
     if not spectra:
         raise ValueError("no rows with a relative frequency")
     return spectra
+
+
+# ScanMaster scans (.zip) are turned into the same spectra as the Slowing
+# (4-shot) tab's Group gated TOFs export; these settings are that tab's
+ZIP_SETTINGS = [
+    ("--", "ScanMaster scans (.zip), processed as Slowing (4-shot)"),
+    ("SigStart", "Signal start (ms)", "float", 27,
+     "Gate of the gated TOFs; each shot's background is its YAG Off shot, as Slowing (4-shot)"),
+    ("SigEnd", "Signal end (ms)", "float", 37),
+    ("UseSetpoint", "Use TCL setpoints (ignore WM)", "bool", True),
+    ("fTHz", "WM channel of the probe (THz)", "int", 542),
+    ("Resonance", "Rest frame probe frequency (THz)", "float", 542.809124,
+     "Zero of the relative frequency when it comes from the WM reading"),
+    ("CalTCLconv", "TCL calibration (MHz/V)", "float", -133.9,
+     "Relative frequency from the setpoints: (setpoint - zero setpoint) x this"),
+    ("perpRestSP", "Perp zero setpoint (V)", "float", 0.,
+     "Setpoint of 0 MHz for the perpendicular probe. With 'Centre kernel at 0 MHz' (the default) "
+     "it doesn't change the result"),
+    ("angledRestSP", "Angled zero-velocity setpoint (V)", "float", -1.7,
+     "Setpoint of 0 MHz (zero velocity) for the angled probe, as Slowing (4-shot)"),
+]
+
+
+def spectra_from_scans(scans, s, rest_sp, groups_text=""):
+    """Spectra (as parse_spectra) from 4-shot ScanMaster scans {label: arrays}
+    (data.LoadWorker), as Slowing (4-shot) > Group gated TOFs: gated TOFs
+    (YAG On - YAG Off) in the gate s["SigStart"]-s["SigEnd"], the passes of
+    each file (or of each group of groups_text, e.g. "004+005, 012") averaged
+    with their standard errors, normalised to the Off fit's amplitude, against
+    the relative probe frequency (MHz) from the setpoints (zero at rest_sp) or
+    the WM. A group of one scan gets the standard errors over its shots.
+    Returns (spectra, problems)."""
+    from analysis_gui.modes.slowing import SlowingTab, parse_subgroups
+    # the relative frequency doesn't depend on the angle or wavelength: they
+    # only go into the velocity axis and back out
+    st = dict(s, CalRestSP=rest_sp, angle=45., wavelength=552.)
+    problems = []
+    per = {}
+    for label, arrays in scans.items():
+        if arrays["off"] is None or arrays["on"].shape[0] < 2:
+            problems.append("%s isn't a 4-shot scan (%s) - left out" % (
+                label, (arrays["settings"]["pattern plugin"] or "").split(".")[-1]))
+            continue
+        gated = EDM.FourShotGated(arrays, s["SigStart"], s["SigEnd"])
+        axis = EDM.SlowingXAxis(arrays, s["UseSetpoint"], s["fTHz"], s["Resonance"], st["angle"],
+                                s["CalTCLconv"], rest_sp, st["wavelength"])
+        per[label] = {"On": gated["on"], "Off": gated["off"], "On err": gated["on err"],
+                      "Off err": gated["off err"], "x": axis["x"], "x unit": "m/s",
+                      "setpoint": arrays["scan params"], "axis": axis, "file": arrays.get("file", "")}
+    ids = list(dict.fromkeys(data.label_id(l) for l in per))
+    groups = parse_subgroups(groups_text) or [[i] for i in ids]
+    spectra = []
+    for gids in groups:
+        members = [l for l in per if data.label_id(l) in gids]
+        gname = "+".join(gids)
+        if not members:
+            problems.append("%s: no 4-shot scans loaded" % gname)
+            continue
+        if len(members) == 1:
+            m = per[members[0]]
+            order = np.argsort(m["setpoint"])
+            avg = {k: np.asarray(m[k])[order] for k in ("On", "Off", "On err", "Off err", "x", "setpoint")}
+        else:
+            try:
+                avg = EDM.AverageSlowingScans([per[m] for m in members])
+            except ValueError as e:
+                problems.append("%s not averaged: %s" % (gname, e))
+                continue
+        axis = per[members[0]]["axis"]
+        signals = {"gated TOF": {"On": (avg["On"], avg["On err"]), "Off": (avg["Off"], avg["Off err"])}}
+        weighted = len(members) > 2       # as Slowing (4-shot): only averages of more than 2 scans
+        try:
+            res = EDM.FitSlowingOnOff(avg["x"], avg["On"], avg["Off"], False, axis["from setpoint"],
+                                      OnErr=avg["On err"], OffErr=avg["Off err"], Weighted=weighted,
+                                      CalTCLconv=s["CalTCLconv"], CalTCLconverr=0., angle=st["angle"],
+                                      wavelength=st["wavelength"])
+        except Exception as e:      # fit trouble only loses the normalised signal
+            print("%s: fit failed - %s" % (gname, e))
+            res = None
+        if res is None:
+            print("%s: Gaussian fits failed - no normalised signal" % gname)
+        else:
+            signals["normalised"] = {"On": (res["norm On"], res["norm On err"]),
+                                     "Off": (res["norm Off"], res["norm Off err"])}
+        x = SlowingTab.mhz_per_ms(axis, st)*np.asarray(avg["x"], float)
+        order = np.argsort(x, kind="stable")
+        signals = {name: {c: (np.asarray(y, float)[order], None if e is None else np.asarray(e, float)[order])
+                          for c, (y, e) in curves.items()} for name, curves in signals.items()}
+        files = list(dict.fromkeys(per[m]["file"] for m in members))
+        name = (os.path.splitext(os.path.basename(files[0]))[0] if len(gids) == 1 and len(files) == 1
+                and files[0] else gname)
+        spectra.append({"name": name, "file": files[0], "group": gname, "x": x[order],
+                        "xcol": "relativeFreq (MHz) from " + axis["source"], "signals": signals,
+                        "scans": members})
+    return spectra, problems
 
 
 # ------------------------------------------------------------------ deconvolution
@@ -469,18 +569,22 @@ class _Selectors:
 class DeconvolutionTab(QtWidgets.QWidget):
     NAME = "Deconvolution analysis"
     KEY = "deconvolution"
-    DESCRIPTION = ("Perpendicular and angled probe spectra from CSV files exported by the other tabs "
-                   "(e.g. Slowing (4-shot) > Group gated TOFs, with relativeFreq (MHz)), "
-                   "plotted against the relative probe frequency and overlaid.")
+    DESCRIPTION = ("Perpendicular and angled probe spectra, from CSV files exported by the other tabs "
+                   "(e.g. Slowing (4-shot) > Group gated TOFs, with relativeFreq (MHz)) or straight from "
+                   "4-shot ScanMaster scans (.zip), plotted against the relative probe frequency, "
+                   "overlaid and deconvolved.")
+    FILE_TYPES = [("Exported CSV (.csv)", ".csv"), ("ScanMaster scans (.zip)", ".zip")]
 
     def __init__(self, folder_getter, qsettings, parent=None):
         super().__init__(parent)
         self.folder_getter = folder_getter
         self.qsettings = qsettings
         self.spectra = {role: {} for role, _, _ in ROLES}
+        self.raw_scans = {role: None for role, _, _ in ROLES}   # loaded .zip scans, processed again on changes
+        self.workers = {role: None for role, _, _ in ROLES}
+        self.load_problems = {role: [] for role, _, _ in ROLES}
         self.pages = []
         self.tables = {}
-        self.worker = None      # loading is quick and done at once
         self._ready = False     # no drawing while the pages are being added
 
         left = QtWidgets.QWidget()
@@ -489,14 +593,35 @@ class DeconvolutionTab(QtWidgets.QWidget):
         desc.setWordWrap(True)
         left_layout.addWidget(desc)
         self.selectors = {}
+        self.file_types = {}
+        self.group_texts = {}
         for role, title, keyword in ROLES:
             sel = DataSelector(folder_getter, keyword, title=title, ext=".csv", passes=False)
-            sel.load_button.setToolTip("Load the selected CSV files (all matching files if none are selected)")
-            sel.load_requested.connect(lambda files, _, role=role: self.load(role, files))
-            sel.cancel_button.setVisible(False)
+            sel.load_requested.connect(lambda files, passes, role=role: self.load(role, files, passes))
+            sel.cancel_button.clicked.connect(lambda _=False, role=role: self.cancel_load(role))
+            kind = QtWidgets.QComboBox()
+            kind.addItems([t for t, _ in self.FILE_TYPES])
+            kind.setToolTip("CSV files exported by the other tabs, or 4-shot ScanMaster scans read directly "
+                            "(gated and averaged as Slowing (4-shot) > Group gated TOFs, with the settings below)")
+            sel.add_row("Files", kind)
+            groups = QtWidgets.QLineEdit()
+            groups.setPlaceholderText("empty = each file on its own")
+            groups.setToolTip("ScanMaster scans: files averaged together joined with +, spectra separated by "
+                              "commas, e.g. 004+005, 012. Empty: one spectrum per file (its passes averaged)")
+            groups.editingFinished.connect(lambda role=role: self.reprocess(role))
+            sel.add_row("Groups", groups)
+            self.file_types[role] = kind
+            self.group_texts[role] = groups
+            kind.currentIndexChanged.connect(lambda _, role=role: self._type_changed(role))
             left_layout.addWidget(sel)
             self.selectors[role] = sel
         self.selector = _Selectors(list(self.selectors.values()))
+        self.zip_box = QtWidgets.QGroupBox("ScanMaster scans")
+        box_layout = QtWidgets.QVBoxLayout(self.zip_box)
+        self.zip_form = SettingsForm(ZIP_SETTINGS)
+        self.zip_form.changed.connect(self.reprocess)
+        box_layout.addWidget(self.zip_form)
+        left_layout.addWidget(self.zip_box)
         left_layout.addStretch()
         scroll = QtWidgets.QScrollArea()
         scroll.setWidget(left)
@@ -580,7 +705,9 @@ class DeconvolutionTab(QtWidgets.QWidget):
         page.add_check("off mean", "Off average", checked=True,
                        tip="Also deconvolve the Off shots averaged over the angled spectra shown (point by "
                            "point; errors propagated from theirs, else the scatter between them), in black")
-        page._add_header("", QtWidgets.QLabel("(kernel, signal and method from the Deconvolution page)"))
+        note = QtWidgets.QLabel("(settings from the Deconvolution page)")
+        note.setToolTip("The kernel, signal, method and bootstrap settings are those of the Deconvolution page")
+        page._add_header("", note)
         self.compare_page = page
         self.add_table("spectra", "Spectra")
         self.add_table("overlay", "Overlay data")
@@ -588,9 +715,12 @@ class DeconvolutionTab(QtWidgets.QWidget):
         self.add_table("comparison", "Comparison data")
 
         self.restore()
+        for role in self.selectors:
+            self._type_changed(role, refresh=False)
         self._ready = True
         for page in self.pages:
-            show_message(page.figure, "Load the perpendicular and angled probe spectra (CSV) to start")
+            show_message(page.figure, "Load the perpendicular and angled probe spectra (CSV or ScanMaster .zip) "
+                                      "to start")
             page.canvas.draw_idle()
 
     # ---------------------------------------------------------- building
@@ -608,18 +738,69 @@ class DeconvolutionTab(QtWidgets.QWidget):
 
     def save(self):
         for role, sel in self.selectors.items():
-            sel.save(self.qsettings, "%s_%s_data" % (self.KEY, role))
+            group = "%s_%s_data" % (self.KEY, role)
+            sel.save(self.qsettings, group)
+            self.qsettings.setValue(group + "/type", self.file_types[role].currentIndex())
+            self.qsettings.setValue(group + "/groups", self.group_texts[role].text())
+        self.zip_form.save(self.qsettings, self.KEY + "_zip")
 
     def restore(self):
         for role, sel in self.selectors.items():
-            sel.load(self.qsettings, "%s_%s_data" % (self.KEY, role))
+            group = "%s_%s_data" % (self.KEY, role)
+            sel.load(self.qsettings, group)
+            try:
+                index = int(self.qsettings.value(group + "/type", 0) or 0)
+            except (TypeError, ValueError):
+                index = 0
+            self.file_types[role].blockSignals(True)
+            self.file_types[role].setCurrentIndex(min(max(index, 0), len(self.FILE_TYPES) - 1))
+            self.file_types[role].blockSignals(False)
+            if self.qsettings.contains(group + "/groups"):
+                self.group_texts[role].setText(str(self.qsettings.value(group + "/groups")))
+        self.zip_form.load(self.qsettings, self.KEY + "_zip")
 
-    def cancel_load(self):
-        pass
+    @property
+    def worker(self):
+        """A loading worker still running (the main window waits for it on closing)"""
+        return next((w for w in self.workers.values() if w is not None), None)
+
+    def cancel_load(self, role=None):
+        for r, w in self.workers.items():
+            if w is not None and role in (None, r):
+                w.cancel()
+
+    def is_zip(self, role):
+        return self.FILE_TYPES[self.file_types[role].currentIndex()][1] == ".zip"
+
+    def _type_changed(self, role, refresh=True):
+        """CSV or ScanMaster files for a panel: the extension looked for, and
+        the fields that only apply to ScanMaster scans"""
+        sel = self.selectors[role]
+        zip_ = self.is_zip(role)
+        sel.passes.setVisible(zip_)
+        sel.cancel_button.setVisible(zip_)
+        label = sel.extra.labelForField(self.group_texts[role])
+        for w in (self.group_texts[role], label):
+            if w is not None:
+                w.setVisible(zip_)
+        sel.load_button.setToolTip(
+            "Load the selected %s (all matching files if none are selected)" %
+            ("ScanMaster scans and average their passes" if zip_ else "CSV files"))
+        self.zip_box.setVisible(any(self.is_zip(r) for r in self.selectors))
+        if refresh:
+            sel.set_ext(self.FILE_TYPES[self.file_types[role].currentIndex()][1])
+            self.save()
+        else:
+            sel.ext = self.FILE_TYPES[self.file_types[role].currentIndex()][1]
+            sel._keyword_tip()
 
     # ---------------------------------------------------------- loading
-    def load(self, role, files):
+    def load(self, role, files, passes=True):
+        if self.is_zip(role):
+            self.load_scans(role, files, passes)
+            return
         self.save()
+        self.raw_scans[role] = None
         spectra, problems = {}, []
         print("\n=== %s: loading %d %s file(s) from %s" % (self.NAME, len(files), role, self.folder_getter()))
         for _, path in files:
@@ -637,6 +818,82 @@ class DeconvolutionTab(QtWidgets.QWidget):
             for p in problems:
                 print("WARNING: " + p)
         self.selectors[role].status.setText(text)
+        for table in self.tables.values():
+            table.export_dir = self.folder_getter()
+        self.update_pages()
+
+    def load_scans(self, role, files, passes):
+        """Read ScanMaster files in the background (as the other tabs), then process them"""
+        if self.workers[role] is not None:
+            return
+        self.save()
+        sel = self.selectors[role]
+        sel.set_busy(True)
+        sel.progress.setRange(0, len(files))
+        sel.progress.setValue(0)
+        worker = data.LoadWorker(files, passes, self)
+        self.workers[role] = worker
+
+        def progress(i, n, name):
+            sel.progress.setValue(i)
+            sel.status.setText("Loading %s (%d of %d)..." % (name, i + 1, n) if name else "")
+
+        def done():
+            self.workers[role] = None
+            sel.set_busy(False)
+
+        worker.progress.connect(progress)
+        worker.loaded.connect(lambda scans, problems: self._scans_loaded(role, scans, problems))
+        worker.finished.connect(done)
+        print("\n=== %s: loading %d %s ScanMaster file(s) from %s" % (self.NAME, len(files), role,
+                                                                    self.folder_getter()))
+        worker.start()
+
+    def _scans_loaded(self, role, scans, problems):
+        self.raw_scans[role] = scans
+        self.load_problems[role] = list(problems)
+        self.reprocess(role)
+
+    def reprocess(self, role=None):
+        """Spectra of the loaded ScanMaster scans with the current settings
+        (all panels holding scans if role is None)"""
+        roles = [r for r in self.selectors if (role is None or r == role) and self.raw_scans[r] is not None
+                 and self.is_zip(r)]
+        if not roles:
+            return
+        self.save()
+        try:
+            s = self.zip_form.values()
+        except ValueError as e:
+            for r in roles:
+                self.selectors[r].status.setText("Settings: %s" % e)
+            return
+        for r in roles:
+            scans = self.raw_scans[r]
+            problems = list(self.load_problems[r])
+            spectra = {}
+            print("\n=== %s: %s probe spectra from %d scan(s), gate %g-%g ms" % (
+                self.NAME, r, len(scans), s["SigStart"], s["SigEnd"]))
+            try:
+                found, more = spectra_from_scans(scans, s, s[r + "RestSP"], self.group_texts[r].text())
+                problems += more
+                for sp in found:
+                    spectra[sp["name"]] = sp
+                    print("%s (%s): %d points, %s, signals: %s" % (
+                        sp["name"], ", ".join(sp["scans"]), len(sp["x"]), sp["xcol"], ", ".join(sp["signals"])))
+            except Exception as e:
+                print(traceback.format_exc())
+                problems.append(str(e))
+            self.spectra[r] = spectra
+            n_files = len({data.label_id(l) for l in scans})
+            text = "%d spectr%s from %d scan%s of %d file%s" % (
+                len(spectra), "um" if len(spectra) == 1 else "a", len(scans), "" if len(scans) == 1 else "s",
+                n_files, "" if n_files == 1 else "s")
+            if problems:
+                text += "\n" + "\n".join(problems)
+                for p in problems:
+                    print("WARNING: " + p)
+            self.selectors[r].status.setText(text)
         for table in self.tables.values():
             table.export_dir = self.folder_getter()
         self.update_pages()
